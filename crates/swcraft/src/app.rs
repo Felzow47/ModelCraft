@@ -68,6 +68,7 @@ pub struct App {
     shot_slot: Arc<std::sync::Mutex<Option<Arc<egui::ColorImage>>>>,
     pending_png: Option<PathBuf>,
     pub assoc_result: Option<String>,
+    pub update: crate::update::Shared,
 }
 
 impl App {
@@ -117,6 +118,7 @@ impl App {
             shot_slot: Default::default(),
             pending_png: None,
             assoc_result: None,
+            update: if startup.ephemeral { Default::default() } else { crate::update::spawn_check(&cc.egui_ctx) },
         };
         for f in &startup.files {
             app.open(f, &cc.egui_ctx);

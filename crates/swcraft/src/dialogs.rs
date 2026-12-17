@@ -14,7 +14,44 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         Some(Dialog::About) => about(app, ctx),
         Some(Dialog::Shortcuts) => shortcuts(app, ctx),
         Some(Dialog::Formats) => formats(app, ctx),
-        None => {}
+        None => update_prompt(app, ctx),
+    }
+}
+
+// ------------------------------------------------------------------ update
+
+fn update_prompt(app: &mut App, ctx: &egui::Context) {
+    use crate::update::State;
+    let st = app.update.lock().unwrap().clone();
+    let busy = matches!(st, State::Downloading(_));
+    let (msg, release) = match st {
+        State::Available(r) => (trf("La version {v} est disponible (vous avez la {c}). La télécharger et l'installer maintenant ? ModelCraft redémarrera tout seul.", &[("v", &r.version), ("c", crate::branding::VERSION)]), Some(r)),
+        State::Downloading(v) => (trf("Téléchargement de la version {v}…", &[("v", &v)]), None),
+        State::Failed(e) => (trf("La mise à jour a échoué : {e}", &[("e", &e)]), None),
+        State::Idle | State::Dismissed => return,
+    };
+    let t = Tokens::get(ctx);
+    let (mut close, mut go) = (false, false);
+    let esc = modal(ctx, "update", vec2(440.0, 120.0), |ui| {
+        close = title_row(ui, tr("Mise à jour"));
+        ui.label(egui::RichText::new(msg).color(t.text_muted));
+        ui.add_space(12.0);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if release.is_some() {
+                go = widgets::icon_pill(ui, "download", tr("Mettre à jour"), true).clicked();
+                close |= widgets::pill_button(ui, tr("Plus tard"), false).clicked();
+            } else if busy {
+                ui.spinner();
+            }
+        });
+    });
+    if go {
+        crate::update::apply(&app.update, release.unwrap(), ctx);
+    } else if (esc || close) && !busy {
+        *app.update.lock().unwrap() = State::Dismissed;
+    }
+    if busy {
+        ctx.request_repaint_after(std::time::Duration::from_millis(200));
     }
 }
 

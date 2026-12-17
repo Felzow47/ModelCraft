@@ -9,7 +9,7 @@ fn main() {
     let dl = sw_format::dl::decode(&d);
     for b in &dl.blocks {
         for f in &b.faces {
-            println!("{:?}|{}|{}|{}", b.path, f.offset, f.positions.len(), f.strips.len());
+            println!("{:?}|{}|{}|{}|{:?}", b.path, f.offset, f.positions.len(), f.strips.len(), f.color);
         }
     }
 }

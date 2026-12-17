@@ -349,6 +349,8 @@ struct Dim {
     /// dimension type (`m_styleSymbolId` → `DimensionStyle`)
     style: i64,
     refs: Vec<V3>,
+    /// The elements it measures (`m_witnessRefs[].m_pWitnessRef` → `m_geomRef.m_elemId`).
+    elems: Vec<i64>,
     line: (V3, V3),
     texts: Vec<V3>,
     /// Each segment's text moved from its place (`m_offset`: model feet along the line's
@@ -784,8 +786,13 @@ impl Annots {
                 if r.int("m_flags").unwrap_or(0) & CONSTRAINT != 0 {
                     return;
                 }
+                let elems = r
+                    .list("m_witnessRefs")
+                    .iter()
+                    .filter_map(|w| tr.objs.get(w.ptr("m_pWitnessRef")?)?.obj("m_geomRef")?.int("m_elemId"))
+                    .collect();
                 if refs.len() >= 2 {
-                    self.dims.push(Dim { id: tr.id, owner, style: r.int("m_styleSymbolId").unwrap_or(-1), refs, line: (o, d), texts, moved, typed });
+                    self.dims.push(Dim { id: tr.id, owner, style: r.int("m_styleSymbolId").unwrap_or(-1), refs, elems, line: (o, d), texts, moved, typed });
                 }
             }
             "SpotElevation" if owner > 0 => {
@@ -1210,6 +1217,11 @@ impl Annots {
     /// overrides it (`over`: an element's own graphics in the view).
     pub(crate) fn draw_hiding(&self, owner: i64, proj: &dyn Fn(V3) -> P2, k: f64, hide: &dyn Fn(i64) -> bool, over: &dyn Fn(i64) -> Option<LineOver>, out: &mut Drawn) {
         self.draw_over(owner, proj, k, &HashMap::default(), hide, over, out);
+    }
+
+    /// The elements linear dimension `id` measures (none known: empty).
+    pub(crate) fn dim_elems(&self, id: i64) -> &[i64] {
+        self.dims.iter().find(|d| d.id == id).map_or(&[], |d| &d.elems)
     }
 
     /// Family document `root`'s parameter of the same name as family parameter `param`.

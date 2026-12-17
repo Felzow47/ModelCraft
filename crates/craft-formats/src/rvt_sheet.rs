@@ -219,6 +219,15 @@ fn rtf_parse(b: &[u8]) -> (String, bool, Vec<sw_format::TextSpan>) {
     (text, shown > 0 && bolds * 2 > shown, spans)
 }
 
+/// A rich text's paragraph left indent (`\liN`, twips), in feet on paper; 0 without one.
+/// shortcut: the first one stands for every paragraph (the one note with any, P-601's).
+fn rtf_indent(b: &[u8]) -> f64 {
+    b.windows(3).enumerate().filter(|(_, w)| w == b"\\li").find_map(|(i, _)| {
+        let d: String = b[i + 3..].iter().take_while(|c| c.is_ascii_digit() || **c == b'-').map(|&c| c as char).collect();
+        d.parse::<f64>().ok()
+    }).map_or(0.0, |tw| tw / 1440.0 / 12.0)
+}
+
 /// Length of a text leader's arrow, and margin of a text frame (feet on paper).
 const ARROW: f64 = 0.0098;
 /// An integer parameter of an element (`ParamValueSetInt`), when set.
@@ -447,6 +456,8 @@ const LINE_BOX: f64 = 1.57;
 struct RawText {
     orig: V3,
     base: V3,
+    /// Its up direction (`m_upVec`), when stored: a text in a vertical plane has no other.
+    up: Option<V3>,
     height: f64,
     flags: i64,
     /// Text type (`TextNoteAttributes`, `TagNoteAttributes`), and bold set in the text itself.
@@ -456,6 +467,8 @@ struct RawText {
     wrap: f64,
     /// Drawn width (`m_trueWidth`, paper feet).
     width: f64,
+    /// Its paragraphs' left indent in its box (rich text `\li`, paper feet).
+    indent: f64,
     /// Leaders: anchor at the text, elbow, end at the arrow.
     leaders: Vec<[V3; 3]>,
     /// Plain text, or for a label the parameters it shows: (param id, prefix, suffix, sample).
@@ -503,8 +516,10 @@ impl RawText {
 fn raw_text(o: &Obj, tr: &Tree) -> Option<RawText> {
     let orig = v3(o.fs("m_orig"))?;
     let base = v3(o.fs("m_baseVec")).unwrap_or([1.0, 0.0, 0.0]);
+    let up = v3(o.fs("m_upVec"));
     let height = num(o, "m_height").filter(|h| *h > 0.0 && *h < 10.0)?;
     let flags = o.int("m_flags").unwrap_or(0);
+    let mut indent = 0.0;
     let (text, bold, spans) = o
         .ptr("m_oRtfData")
         .or_else(|| o.ptr("m_oSavedRtfData"))
@@ -513,6 +528,7 @@ fn raw_text(o: &Obj, tr: &Tree) -> Option<RawText> {
             Some(G::Is(v)) => {
                 let bytes: Vec<u8> = v.iter().map(|&x| x as u8).collect();
                 let parsed = rtf_parse(&bytes);
+                indent = rtf_indent(&bytes);
                 // RTF_DEBUG=<part of a text>: the RTF of the texts holding it
                 if std::env::var("RTF_DEBUG").is_ok_and(|q| parsed.0.contains(q.as_str())) {
                     eprintln!("RTF in {} {:?}: {}", tr.id, parsed.0, String::from_utf8_lossy(&bytes));
@@ -541,7 +557,7 @@ fn raw_text(o: &Obj, tr: &Tree) -> Option<RawText> {
     let xyz = |l: &Obj, k: &str| v3(l.fs(k)).or_else(|| l.obj(k).and_then(|x| v3(x.fs("m_xyz"))));
     let leaders = o.ptrs("m_leaders").iter().filter_map(|&i| tr.objs.get(i)).filter_map(|l| Some([xyz(l, "m_anchor")?, xyz(l, "m_elbow")?, xyz(l, "m_end")?])).collect();
     let width = num(o, "m_trueWidth").filter(|w| w.is_finite() && *w > 0.0).unwrap_or(0.0);
-    Some(RawText { orig, base, height, flags, attr: o.int("m_attrId").unwrap_or(-1), bold, wrap, width, leaders, text, params, seps, fmts, spans })
+    Some(RawText { orig, base, up, height, flags, attr: o.int("m_attrId").unwrap_or(-1), bold, wrap, width, indent, leaders, text, params, seps, fmts, spans })
 }
 
 /// A schedule's stored table: title / header sections (rows heights, column widths, cells).
@@ -3232,8 +3248,16 @@ impl Sheets {
         let mut insts: Vec<(usize, &(i64, i64, Trf))> = self.instances.iter().enumerate().filter(|i| i.1 .0 == id).collect();
         let area = |i: &(usize, &(i64, i64, Trf))| self.symbols.get(&i.1 .1).and_then(|s| s.outline).map(|o| (o[2] - o[0]) * (o[3] - o[1])).unwrap_or(0.0);
         insts.sort_by(|a, b| area(b).total_cmp(&area(a)));
+        let mut placed: Vec<(i64, V3, V3, Option<&HashMap<i64, i64>>)> = Vec::new();
         for (k, (ix, (_, sym, tf))) in insts.into_iter().enumerate() {
             let Some(sy) = self.symbols.get(sym) else { continue };
+            // (a copy of a family placed exactly over another, same type and values, printed
+            // once: AC-111's and AC-301's two key plans, one "N")
+            let here = (*sym, tf.apply([0.0; 3]), tf.lin([1.0, 0.0, 0.0]), self.inst_ints.get(ix));
+            if placed.iter().any(|p| p.0 == here.0 && p.3 == here.3 && (0..3).all(|c| (p.1[c] - here.1[c]).abs() < 1e-6 && (p.2[c] - here.2[c]).abs() < 1e-9)) {
+                continue;
+            }
+            placed.push(here);
             // (one hidden on the sheet, as a view hides an element: a schedule's title, P-101)
             if self.views.get(&id).zip(self.inst_ids.get(ix)).is_some_and(|(v, i)| v.hidden.contains(i)) {
                 continue;
@@ -3436,6 +3460,21 @@ impl Sheets {
             e.map(|e| [e[0] as f32, e[1] as f32, e[2] as f32, e[3] as f32])
         });
         out.extent = ext.unwrap_or([0.0, 0.0, 0.841, 0.594]);
+        // a print stops at the paper: what lies wholly past the title block is left out (AC-XX2's
+        // grid heads F2, G1 past its right edge where their view runs off the sheet)
+        if let Some(e) = extent.map(|e| [m(e[0]), m(e[1]), m(e[2]), m(e[3])]) {
+            let off = |b: [f32; 4]| b[2] < e[0] || b[0] > e[2] || b[3] < e[1] || b[1] > e[3];
+            out.texts.retain(|t| {
+                let fs = sw_format::font_size(t.height);
+                let lines = t.text.split('\n').count() as f32;
+                let r = t.text.split('\n').map(|l| sw_format::arial_width(l, fs, t.bold)).fold(0.0f32, f32::max) + lines * t.height * 1.5;
+                !off([t.pos[0] - r, t.pos[1] - r, t.pos[0] + r, t.pos[1] + r])
+            });
+            out.strokes.retain(|s| {
+                let b = s.pts.iter().fold([f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY], |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]);
+                !off(b)
+            });
+        }
         out
     }
 
@@ -3990,7 +4029,23 @@ impl Sheets {
                 let c = k.coords(t.apply([0.0; 3]));
                 c[2] < k.lo[2] || c[2] > k.hi[2]
             });
-            if !self.hides(view, *id, *cat) && !range.is_some_and(|k| k.misses(ft(*lo), ft(*hi))) && !origin_out {
+            // (a pipe wholly above the view's top clip plane, outside any plan region, with its
+            // centre in the crop: Revit keeps it in the plan's view, so its tag shows: P-151/P-152's
+            // risers "EF - DN250", "A - DN100"; probe_riser.py: no other of 1364 tagged elements,
+            // a generic model and an air terminal above the top stay hidden, as do pipes above a
+            // region's top; shortcut: rule from 2 pipes, recheck if a tag of a pipe above shows extra)
+            let above_in_crop = plan_view
+                && *cat == PIPES
+                && region.is_none()
+                && top.is_some_and(|t| t.is_finite() && ft(*lo)[2] > t)
+                && range.is_some_and(|k| {
+                    let c = k.coords(ft([(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5]));
+                    (0..2).all(|i| c[i] >= k.lo[i] && c[i] <= k.hi[i])
+                });
+            if above_in_crop && std::env::var_os("ABOVE_DEBUG").is_some() && range.is_some_and(|k| k.misses(ft(*lo), ft(*hi))) {
+                eprintln!("ABOVE {id} {} cat {cat} z {:.3}..{:.3} top {top:?} region {}", vp.view, ft(*lo)[2], ft(*hi)[2], region.is_some());
+            }
+            if !self.hides(view, *id, *cat) && (above_in_crop ||!range.is_some_and(|k| k.misses(ft(*lo), ft(*hi)))) && !origin_out {
                 in_range.insert(*id);
             }
             if let Some(k) = range.filter(|_| std::env::var_os("TAG_DEBUG").is_some()) {
@@ -4493,9 +4548,42 @@ impl Sheets {
         let primary_hidden = self.views.get(&view.primary).map(|p| &p.hidden);
         let hide = |e: i64| view.hidden.contains(&e) || primary_hidden.is_some_and(|h| h.contains(&e));
         let over = |e: i64| self.line_over(view, e);
-        self.ann.draw_hiding(vp.view, &proj, vp.scale, &hide, &over, &mut ann);
-        if view.primary > 0 {
-            self.ann.draw_hiding(view.primary, &proj, vp.scale, &hide, &over, &mut ann);
+        // a dimension is shown only when the view shows every element it measures: a grid the
+        // view shows (cropped: crossing its crop, as drawn below), nothing the view hides (as
+        // Revit does on all 932 primary dimensions of the 72 dependent views: P-153, P-403)
+        let plan = view.dir.is_some_and(|d| d[2].abs() > 0.99) && view.class.to_ascii_lowercase().contains("plan");
+        let upright = view.dir.is_some_and(|d| d[2].abs() < 1e-6) && !view.hidden_cats.contains(&GRIDS);
+        let dim_hide = |boxes: Option<([f64; 4], [f64; 4])>| {
+            let hide = &hide;
+            let keep = &keep;
+            let proj = &proj;
+            move |e: i64| {
+                hide(e)
+                    || self.ann.dim_elems(e).iter().any(|&m| {
+                        hide(m)
+                            // a linked model (not drawn: Revit shows none of the 18 dimensions on its unloaded links)
+                            || self.link_insts.contains(&m)
+                            || self.grids.iter().find(|g| g.id == m).is_some_and(|g| {
+                                if plan {
+                                    !self.grid_shown(view, keep, g)
+                                        || boxes.is_some_and(|(ub, dub)| {
+                                            let (fa, fb, two) = self.grid_ends(vp.view, view, g, proj);
+                                            clip(fa, fb, if two.0 && two.1 { dub } else { ub }).is_none()
+                                        })
+                                } else {
+                                    // sections and elevations: the grids running square to them
+                                    upright && (self.datum_hidden(view, g.id) || self.grid_cross(g, o, nz).is_none())
+                                }
+                            })
+                    })
+            }
+        };
+        // (a cropped view's: below, once its crop is known)
+        if !cropped {
+            self.ann.draw_hiding(vp.view, &proj, vp.scale, &dim_hide(None), &over, &mut ann);
+            if view.primary > 0 {
+                self.ann.draw_hiding(view.primary, &proj, vp.scale, &dim_hide(None), &over, &mut ann);
+            }
         }
         if uv_box.is_none() {
             // no crop: the extents of what is seen
@@ -4536,6 +4624,12 @@ impl Sheets {
             }
             None => ub,
         };
+        if cropped {
+            self.ann.draw_hiding(vp.view, &proj, vp.scale, &dim_hide(Some((ub, dub))), &over, &mut ann);
+            if view.primary > 0 {
+                self.ann.draw_hiding(view.primary, &proj, vp.scale, &dim_hide(Some((ub, dub))), &over, &mut ann);
+            }
+        }
         // on a sheet a view puts its origin (its crop's, active or not) at the viewport offset;
         // a view drawn alone is centred on what it shows
         // (legends and drafting views put their origin there too: their title then sits under
@@ -4997,6 +5091,9 @@ impl Sheets {
                     _ => dflt,
                 };
                 let (b1, b2) = (show(fl, t1), show(fl >> 2, t2));
+                if std::env::var("GRID_DEBUG").is_ok_and(|v| v.split(',').any(|x| x == vp.view.to_string())) {
+                    eprintln!("GRID {:?} type bubbles {t1} {t2} flags {fl:#x} shown {b1} {b2} rec {}", g.name, rec.is_some());
+                }
                 for (end, dir) in [(p, [-ux, -uy]), (q, [ux, uy])].into_iter().zip([b1, b2]).filter(|e| e.1).map(|e| e.0) {
                     // the bubble past the end of the line, upright
                     let r = sy.outline.map_or(0.0, |o| (o[3] - o[1]).abs() * 0.5);
@@ -5180,7 +5277,7 @@ impl Sheets {
             if model_cats.contains_key(&tg.target) && (!in_range.contains(&tg.target) || blank) {
                 if tag_debug {
                     let h = mp.apply(tg.head);
-                    eprintln!("TAG {} view {} target {} not drawn (inked {}), head at {:.4},{:.4} m (paper) {}", tg.id, vp.view, tg.target, inked.contains(&tg.target), h[0] * FEET, h[1] * FEET, range_info.get(&tg.target).map_or("", |s| s.as_str()));
+                    eprintln!("TAG {} view {} target {} not drawn (inked {}), head at {:.4},{:.4} m (paper) {} line {:?}", tg.id, vp.view, tg.target, inked.contains(&tg.target), h[0] * FEET, h[1] * FEET, range_info.get(&tg.target).map_or("", |s| s.as_str()), self.mep_lines.get(&tg.target));
                 }
                 continue;
             }
@@ -5276,9 +5373,9 @@ impl Sheets {
                 continue;
             }
             if tag_debug {
-                eprintln!("TAG {} view {} drawn target {} (cat {:?} in range {} hides {:?}) symbol {} family {} at {:.1},{:.1} mm labels {:?}", tg.id, vp.view, tg.target, model_cats.get(&tg.target), in_range.contains(&tg.target), model_cats.get(&tg.target).map(|c| self.hides(view, tg.target, *c)), tg.symbol, sy.family, h[0] * 304.8, h[1] * 304.8, sy.tags.iter().map(|t| t.params.iter().map(|p| p.0).collect::<Vec<_>>()).collect::<Vec<_>>());
+                eprintln!("TAG {} view {} drawn target {} (cat {:?} in range {} hides {:?}) symbol {} family {} at {:.1},{:.1} mm labels {:?} {}", tg.id, vp.view, tg.target, model_cats.get(&tg.target), in_range.contains(&tg.target), model_cats.get(&tg.target).map(|c| self.hides(view, tg.target, *c)), tg.symbol, sy.family, h[0] * 304.8, h[1] * 304.8, sy.tags.iter().map(|t| t.params.iter().map(|p| p.0).collect::<Vec<_>>()).collect::<Vec<_>>(), range_info.get(&tg.target).map_or("", |s| s.as_str()));
             }
-            let texts0 = out.texts.len();
+            let (texts0, strokes0, fills0) = (out.texts.len(), out.strokes.len(), out.fills.len());
             self.put_symbol(out, sy, &tf, None);
             for t in &sy.texts {
                 push_text(out, t, Some(&tf), 1.0, t.text.clone(), self.look(t));
@@ -5357,6 +5454,69 @@ impl Sheets {
                 }
                 if pts.len() >= 2 {
                     out.strokes.push(Stroke2d { pts, width: m(self.ann.pen(1)), color: [0; 3] });
+                }
+            }
+            // a tag of the primary view shows in a dependent view only when all of it, its
+            // leader too, lies within the dependent view's annotation crop (Revit, on the 72
+            // dependent views on sheets: no tag shown otherwise; P-212's keynote "2" crosses it)
+            if tg.owner != vp.view {
+                if let Some(r) = acrop {
+                    // its texts' box (turned ones: their anchors), its lines
+                    let shown: Vec<Text2d> = out.texts[texts0..].iter().filter(|t| marked_key(&t.text).is_none()).cloned().collect();
+                    // (a turned one: the corners of its line along its direction)
+                    let tb = texts_box(&shown).unwrap_or_else(|| {
+                        shown.iter().fold([f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY], |b, t| {
+                            let w = sw_format::arial_width(t.text.lines().next().unwrap_or(""), sw_format::font_size(t.height), t.bold);
+                            let a = -[0.0, 0.5, 1.0][t.halign.min(2) as usize] * w;
+                            let (d, n) = (t.dir, [-t.dir[1], t.dir[0]]);
+                            [(a, -t.height), (a + w, -t.height), (a, t.height), (a + w, t.height)].iter().fold(b, |b, (u, v)| {
+                                let q = [t.pos[0] + d[0] * u + n[0] * v, t.pos[1] + d[1] * u + n[1] * v];
+                                [b[0].min(q[0]), b[1].min(q[1]), b[2].max(q[0]), b[3].max(q[1])]
+                            })
+                        })
+                    });
+                    let mut b = [tb[0] as f64, tb[1] as f64, tb[2] as f64, tb[3] as f64];
+                    for q in out.strokes[strokes0..].iter().flat_map(|st| st.pts.iter()) {
+                        b = [b[0].min(q[0] as f64), b[1].min(q[1] as f64), b[2].max(q[0] as f64), b[3].max(q[1] as f64)];
+                    }
+                    // (paper metres; half a millimetre for how our box differs from Revit's)
+                    let (r, e) = ([m(r[0]) as f64, m(r[1]) as f64, m(r[2]) as f64, m(r[3]) as f64], 0.0005);
+                    // (and it, or what it tags, reaches into the view's crop itself: a model
+                    // element's line or origin; a detail item, drawn in the view, will do:
+                    // AC-212's keynote "9" on a duct's insulation just below its crop is not shown)
+                    let mc = mcrop.map(|c| [m(c[0].min(c[2])) as f64, m(c[1].min(c[3])) as f64, m(c[0].max(c[2])) as f64, m(c[1].max(c[3])) as f64]);
+                    // (what it tags reaches into the crop with its width: a duct or pipe's line,
+                    // grown by half its size, as Revit's box of it)
+                    let grow = self.mep_widths.get(&tg.target).map_or(0.0, |w| m(w * 0.5 * vp.scale) as f64);
+                    let in_crop = |q: [f64; 2]| mc.is_none_or(|c| q[0] >= c[0] - grow && q[0] <= c[2] + grow && q[1] >= c[1] - grow && q[1] <= c[3] + grow);
+                    let box_in = mc.is_none_or(|c| !(b[2] < c[0] || b[0] > c[2] || b[3] < c[1] || b[1] > c[3]));
+                    let target_in = || {
+                        let at = |q: V3| {
+                            let p = mp.apply(q);
+                            in_crop([m(p[0]) as f64, m(p[1]) as f64])
+                        };
+                        if let Some((a, z)) = self.mep_lines.get(&tg.target) {
+                            // (along its line, as Revit's box of it would)
+                            (0..=8).any(|k| {
+                                let t = k as f64 / 8.0;
+                                at([a[0] + (z[0] - a[0]) * t, a[1] + (z[1] - a[1]) * t, a[2] + (z[2] - a[2]) * t])
+                            })
+                        } else {
+                            // shortcut: a family's extent is not known here, so it counts as in the
+                            // crop; use its box when a sheet shows a tag of one past the crop
+                            true
+                        }
+                    };
+                    if b[0] < r[0] - e || b[1] < r[1] - e || b[2] > r[2] + e || b[3] > r[3] + e || !(box_in || target_in()) {
+                        if tag_debug {
+                            eprintln!("TAG {} view {} of the primary view, past the annotation crop", tg.id, vp.view);
+                        }
+                        // (its keynote keeps the number it takes on the sheet)
+                        let keys: Vec<Text2d> = out.texts.drain(texts0..).filter(|t| marked_key(&t.text).is_some()).map(|t| Text2d { text: t.text, ..Default::default() }).collect();
+                        out.texts.extend(keys);
+                        out.strokes.truncate(strokes0);
+                        out.fills.truncate(fills0);
+                    }
                 }
             }
         }
@@ -6102,7 +6262,8 @@ fn push_text(out: &mut Sheet2d, t: &RawText, tf: Option<&Trf>, hk: f64, text: St
     // (mirrored: its up direction turned to its other side)
     let (o, b, mirrored) = match tf {
         Some(tf) => {
-            let (b, u) = (tf.lin(t.base), tf.lin([-t.base[1], t.base[0], 0.0]));
+            // (its stored up, else a quarter turn from its base in its plane)
+            let (b, u) = (tf.lin(t.base), tf.lin(t.up.unwrap_or([-t.base[1], t.base[0], 0.0])));
             (tf.apply(t.orig), b, b[0] * u[1] - b[1] * u[0] < 0.0)
         }
         None => (t.orig, t.base, false),
@@ -6145,6 +6306,11 @@ fn push_text(out: &mut Sheet2d, t: &RawText, tf: Option<&Trf>, hk: f64, text: St
         (true, false) => (o, [-b[0], -b[1], b[2]], 2 - h.min(2), 2 - v),
         _ => (o, b, h, v),
     };
+    // (its paragraphs indented from its box's left: their room starts further along its line,
+    // the box turned for readability too: P-601's centred "SURPRESSEUR" half its 12.7 mm indent right)
+    let ind = t.indent * hk;
+    let k = ind * (1.0 - h.min(2) as f64 * 0.5) / l;
+    let o = [o[0] + b[0] * k, o[1] + b[1] * k, o[2]];
     // (its rich text's parts when it is the text itself, not a label's values)
     let spans = if text == t.text { t.spans.clone() } else { Vec::new() };
     // (bold by its type or when its rich text mostly is, unless its parts say which are, whatever
@@ -6159,7 +6325,7 @@ fn push_text(out: &mut Sheet2d, t: &RawText, tf: Option<&Trf>, hk: f64, text: St
         valign: v,
         text,
         bold,
-        wrap: m(t.wrap * hk),
+        wrap: m(if t.wrap > 0.0 { (t.wrap * hk - ind).max(0.0) } else { 0.0 }),
         color,
         font: lk.font,
         italic: lk.italic,
@@ -6168,6 +6334,8 @@ fn push_text(out: &mut Sheet2d, t: &RawText, tf: Option<&Trf>, hk: f64, text: St
         tab: m(lk.tab * hk),
         // (a text note's words break; a label's run past)
         break_words: t.params.is_empty(),
+        note: t.params.is_empty(),
+        label: !t.params.is_empty(),
     });
 }
 
@@ -6867,6 +7035,12 @@ mod tests {
         let t = "x".repeat(100);
         let s = text_size(4.0 * LINE_BOX * 0.01, 0.25, &t);
         assert!((s - 0.01).abs() < 1e-8, "{s}");
+    }
+
+    #[test]
+    fn rtf_indents() {
+        assert!((rtf_indent(br"{\rtf1\pard\li720\qc\caps Surpresseur\line x\par}") - 0.5 / 12.0).abs() < 1e-12);
+        assert_eq!(rtf_indent(br"{\rtf1\pard a\line b\par}"), 0.0);
     }
 
     #[test]

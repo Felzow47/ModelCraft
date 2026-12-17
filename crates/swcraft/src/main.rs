@@ -25,6 +25,7 @@ mod render;
 mod script;
 mod settings;
 mod theme;
+mod update;
 mod viewer;
 mod widgets;
 

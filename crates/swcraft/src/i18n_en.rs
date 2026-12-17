@@ -1,6 +1,12 @@
 //! English strings: French source -> English. Checked by i18n tests.
 
 pub static EN: &[(&str, &str)] = &[
+    ("Mise à jour", "Update"),
+    ("Mettre à jour", "Update"),
+    ("Plus tard", "Later"),
+    ("La version {v} est disponible (vous avez la {c}). La télécharger et l'installer maintenant ? ModelCraft redémarrera tout seul.", "Version {v} is available (you have {c}). Download and install it now? ModelCraft will restart on its own."),
+    ("Téléchargement de la version {v}…", "Downloading version {v}…"),
+    ("La mise à jour a échoué : {e}", "The update failed: {e}"),
     ("Lecteur", "Reader"),
     ("Hors niveau", "No storey"),
     ("Schéma IFC", "IFC schema"),

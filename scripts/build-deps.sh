@@ -49,11 +49,14 @@ fi
 
 if [ ! -f "$DEPS/assimp/lib/libassimp.a" ]; then
     fetch https://github.com/assimp/assimp.git "$ASSIMP_TAG" "$DEPS/src/assimp"
+    # assimp names the Draco target "draco" on any WIN32, but Draco only makes that target under MSVC (mingw gets draco_static)
+    sed -i 's/IF(MSVC OR WIN32)/IF(MSVC)/' "$DEPS/src/assimp/CMakeLists.txt"
     cmake -S "$DEPS/src/assimp" -B "$DEPS/build/assimp" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$TC" \
         -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$DEPS/assimp" -DBUILD_SHARED_LIBS=OFF \
         -DASSIMP_BUILD_VRML_IMPORTER=OFF -DASSIMP_BUILD_USD_IMPORTER=ON -DASSIMP_BUILD_TESTS=OFF \
         -DASSIMP_BUILD_ASSIMP_TOOLS=OFF -DASSIMP_BUILD_SAMPLES=OFF -DASSIMP_NO_EXPORT=ON \
-        -DASSIMP_BUILD_ZLIB=ON -DASSIMP_WARNINGS_AS_ERRORS=OFF -DASSIMP_INSTALL_PDB=OFF         -DASSIMP_BUILD_DRACO=ON -DASSIMP_BUILD_DRACO_STATIC=ON
+        -DASSIMP_BUILD_ZLIB=ON -DASSIMP_WARNINGS_AS_ERRORS=OFF -DASSIMP_INSTALL_PDB=OFF \
+        -DASSIMP_BUILD_DRACO=ON -DASSIMP_BUILD_DRACO_STATIC=ON
     cmake --build "$DEPS/build/assimp" -j "$JOBS"
     cmake --install "$DEPS/build/assimp"
     # the static zlib is built with a "d"/no suffix depending on the generator: keep the name build.rs links

@@ -125,6 +125,17 @@ fn main() {
                     * squeeze
             };
             let tab = if t.tab > 0.0 { t.tab * k } else { 12.7 };
+            // (a range's width as Revit counts it to break rows, 1/384 inch)
+            let row_units = |r: &std::ops::Range<usize>| -> f32 {
+                parts
+                    .iter()
+                    .map(|(p, b, i, _, sc)| {
+                        let (s0, s1) = (p.start.max(r.start), p.end.min(r.end));
+                        let f = if *sc != 0 { t.font_size() * sw_format::SCRIPT_SIZE } else { t.font_size() };
+                        if s0 < s1 { sw_format::row_width(&t.text[s0..s1], f, *b, *i, &t.font) } else { 0.0 }
+                    })
+                    .sum::<f32>()
+            };
             // its rows: its lines, wrapped at its width as the viewer wraps them (byte ranges)
             let mut rows: Vec<std::ops::Range<usize>> = Vec::new();
             let mut start = 0;
@@ -132,10 +143,28 @@ fn main() {
                 let range = start..start + line.len();
                 start = range.end + 1;
                 if t.wrap > 0.0 {
-                    // (as the viewer breaks it; Revit lets a row run `WRAP_SLACK` past its width)
-                    // (its tab stops, fixed where Revit measures its words narrower, as far apart
-                    // as the slack makes its width: "\tNECESSARY" past AC-100's box)
-                    rows.extend(sw_format::break_line(&t.text, range, t.wrap * k * sw_format::WRAP_SLACK, tab * sw_format::WRAP_SLACK, t.break_words, &mut |r| width_of(&r)));
+                    // (as the viewer breaks it: a note's rows measured as Revit measures them,
+                    // `row_width`; a label's at `label_row_size`; a schedule cell's still in nominal widths
+                    // with `WRAP_SLACK`)
+                    if t.label {
+                        let tab = if t.tab > 0.0 { t.tab } else { 0.0127 } / sw_format::ROW_UNIT;
+                        let size = sw_format::label_row_size(t.height, t.bold);
+                        let mut units = |r: std::ops::Range<usize>| -> f32 {
+                            parts
+                                .iter()
+                                .map(|(p, b, i, _, _)| {
+                                    let (s0, s1) = (p.start.max(r.start), p.end.min(r.end));
+                                    if s0 < s1 { sw_format::row_width(&t.text[s0..s1], size, *b, *i, &t.font) } else { 0.0 }
+                                })
+                                .sum::<f32>()
+                        };
+                        rows.extend(sw_format::break_line(&t.text, range, (t.wrap / sw_format::ROW_UNIT).round() + sw_format::LABEL_SLACK, tab, t.break_words, &mut units));
+                    } else if t.note {
+                        let tab = if t.tab > 0.0 { t.tab } else { 0.0127 } / sw_format::ROW_UNIT;
+                        rows.extend(sw_format::break_line(&t.text, range, (t.wrap / sw_format::ROW_UNIT).round(), tab, t.break_words, &mut |r| row_units(&r)));
+                    } else {
+                        rows.extend(sw_format::break_line(&t.text, range, t.wrap * k * sw_format::WRAP_SLACK, tab * sw_format::WRAP_SLACK, t.break_words, &mut |r| width_of(&r)));
+                    }
                 } else {
                     rows.push(range);
                 }

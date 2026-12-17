@@ -2239,16 +2239,45 @@ fn sheet_2d(ui: &mut egui::Ui, doc: &mut Document, rect: Rect, r: &sw_format::Br
         // its rows: each line, broken where it wraps (byte ranges of the text)
         let mut rows: Vec<std::ops::Range<usize>> = Vec::new();
         let mut start = 0;
-        // (Revit lets a row run a little past its width: `WRAP_SLACK`)
-        let width = tx.wrap * sw_format::WRAP_SLACK / em * REF;
+        // (measured as Revit measures a row to break it, 1/384 inch: `row_width`)
+        let width = (tx.wrap / sw_format::ROW_UNIT).round();
+        let row_units = |r: &std::ops::Range<usize>| -> f32 {
+            parts
+                .iter()
+                .map(|(p, b, i, _, sc)| {
+                    let (s0, s1) = (p.start.max(r.start), p.end.min(r.end));
+                    let f = if *sc != 0 { em * sw_format::SCRIPT_SIZE } else { em };
+                    if s0 < s1 { sw_format::row_width(&tx.text[s0..s1], f, *b, *i, &tx.font) } else { 0.0 }
+                })
+                .sum::<f32>()
+        };
         for line in tx.text.split('\n') {
             let range = start..start + line.len();
             start = range.end + 1;
             if tx.wrap > 0.0 && !line.is_empty() {
                 // broken where Revit breaks it, a tab that does not fit starting the next row
-                // (its tab stops, fixed where Revit measures its words narrower, as far apart
-                // as the slack makes its width: "\tNECESSARY" past AC-100's box)
-                rows.extend(sw_format::break_line(&tx.text, range, width, tab * sw_format::WRAP_SLACK, tx.break_words, &mut |r| p.layout_job(job_of(&r, REF)).size().x));
+                // (a note's rows measured as Revit measures them, `row_width`, a label's at
+                // `label_row_size`; a schedule cell's still at the reference size, with
+                // `WRAP_SLACK`: Revit lets them run past their box)
+                if tx.label {
+                    let tab = if tx.tab > 0.0 { tx.tab } else { 0.0127 } / sw_format::ROW_UNIT;
+                    let size = sw_format::label_row_size(tx.height, tx.bold);
+                    let mut units = |r: std::ops::Range<usize>| -> f32 {
+                        parts
+                            .iter()
+                            .map(|(q, b, i, _, _)| {
+                                let (s0, s1) = (q.start.max(r.start), q.end.min(r.end));
+                                if s0 < s1 { sw_format::row_width(&tx.text[s0..s1], size, *b, *i, &tx.font) } else { 0.0 }
+                            })
+                            .sum::<f32>()
+                    };
+                    rows.extend(sw_format::break_line(&tx.text, range, width + sw_format::LABEL_SLACK, tab, tx.break_words, &mut units));
+                } else if tx.note {
+                    let tab = if tx.tab > 0.0 { tx.tab } else { 0.0127 } / sw_format::ROW_UNIT;
+                    rows.extend(sw_format::break_line(&tx.text, range, width, tab, tx.break_words, &mut |r| row_units(&r)));
+                } else {
+                    rows.extend(sw_format::break_line(&tx.text, range, tx.wrap * sw_format::WRAP_SLACK / em * REF, tab * sw_format::WRAP_SLACK, tx.break_words, &mut |r| p.layout_job(job_of(&r, REF)).size().x));
+                }
             } else {
                 rows.push(range);
             }

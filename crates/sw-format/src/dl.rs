@@ -199,6 +199,11 @@ pub fn decode_ctl(d: &[u8], ctl: &crate::Ctl, range: (f32, f32)) -> crate::Resul
         ctl.check()
     };
     dec.run(d, 0, true, &mut visit, &mut prog)?;
+    for b in &mut blocks {
+        if let Some(c) = dec.doc_colors.get(&b.path.as_deref().map(file_key).unwrap_or_default()) {
+            b.faces.iter_mut().filter(|f| f.color.is_none()).for_each(|f| f.color = Some(*c));
+        }
+    }
     Ok(DisplayList { blocks })
 }
 
@@ -220,13 +225,20 @@ pub struct Decoder {
     /// comes right after it); and the appearance given before the document's first face.
     held: Option<(Option<String>, FacePatch)>,
     default_color: Option<[u8; 3]>,
+    /// A name (not empty) seen since the last face or appearance: a document's own appearance
+    /// follows its material's ("Steel", then empty strings).
+    named: bool,
+    /// Each document's own appearance (by [`file_key`] of its path, "" for none): in an
+    /// assembly it comes after the document's faces, for those without one of their own.
+    pub doc_colors: std::collections::HashMap<String, [u8; 3]>,
 }
 
-/// An appearance (`…plastic`, `…steel`: a CString name, then 0x02 and its colour as a Windows
-/// COLORREF, red green blue 0) at `e`, the end of its name.
+/// An appearance (`…plastic`, `…steel`: a CString name, then 0x02 or 0x03 and its colour as a
+/// Windows COLORREF, red green blue 0) at `e`, the end of its name (0x03: CRUSH's
+/// "blackspraypaint" 15,15,15 and its wheels' grey-blue "defaultplastic").
 fn appearance_color(d: &[u8], e: usize) -> Option<[u8; 3]> {
     let b = d.get(e..e + 5)?;
-    (b[0] == 2 && b[4] == 0).then(|| [b[1], b[2], b[3]])
+    (matches!(b[0], 2 | 3) && b[4] == 0).then(|| [b[1], b[2], b[3]])
 }
 
 enum Extent {
@@ -317,12 +329,26 @@ impl Decoder {
                                 self.default_color = None;
                             }
                             self.cur_path = Some(s);
+                            self.named = false;
                         } else if let Some(c) = appearance_color(d, e).filter(|_| !s.is_empty() && !s.contains(|c: char| matches!(c, '\\' | '/' | '.'))) {
-                            // after a face: its own; before its document's first face: theirs
+                            // after its material's name ("Steel", "", "defaultplastic"): a body's
+                            // or the document's own, the last one written for the document goes
+                            // to its faces left without any, those before it too (in an assembly
+                            // it follows the faces: CRUSH's parts, yellow, red…)
+                            // shortcut: one with no material name is taken for a face's
+                            let named = std::mem::take(&mut self.named);
+                            if named {
+                                self.doc_colors.insert(self.cur_path.as_deref().map(file_key).unwrap_or_default(), c);
+                            }
+                            // after a face: its own (not a body's); before its document's first
+                            // face: theirs
                             match self.held.as_mut() {
-                                Some((_, f)) => f.color = Some(c),
+                                Some((_, f)) if !named => f.color = Some(c),
+                                Some(_) => {}
                                 None => self.default_color = Some(c),
                             }
+                        } else if !s.is_empty() {
+                            self.named = true;
                         }
                         self.mpos = (base + e).max(at + 1);
                     }
@@ -343,6 +369,7 @@ impl Decoder {
                                 visit(p.as_deref(), f)?;
                             }
                             face.color = self.default_color;
+                            self.named = false;
                             self.held = Some((self.cur_path.clone(), face));
                             self.fpos = base + next;
                         }
@@ -391,10 +418,11 @@ impl<'a> StreamDecoder<'a> {
         Ok(())
     }
 
-    pub fn finish(mut self) -> crate::Result<()> {
+    /// Ends the stream; returns the documents' own appearances ([`Decoder::doc_colors`]).
+    pub fn finish(mut self) -> crate::Result<std::collections::HashMap<String, [u8; 3]>> {
         let ctl = self.ctl;
         self.dec.run(&self.buf, self.base, true, self.visit, &mut |_| ctl.check())?;
-        Ok(())
+        Ok(self.dec.doc_colors)
     }
 
     /// Current size of the internal buffer (diagnostics).

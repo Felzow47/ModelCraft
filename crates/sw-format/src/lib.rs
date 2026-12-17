@@ -281,6 +281,12 @@ pub struct Text2d {
     /// A word wider than a row is broken between characters (a text note's), else it runs
     /// past (a label's: Revit never breaks "103" or "AC-401" in a tag).
     pub break_words: bool,
+    /// A text note's: its rows break where Revit's measure says ([`row_width`]); else (labels,
+    /// schedule headings) in nominal widths with [`WRAP_SLACK`].
+    pub note: bool,
+    /// A label's (a tag's or a title block's): its rows break where Revit's measure for labels
+    /// says ([`label_row_size`]).
+    pub label: bool,
 }
 
 impl Text2d {
@@ -501,6 +507,68 @@ pub fn arial_width(s: &str, fs: f32, bold: bool) -> f32 {
         / 1000.0
         * fs
 }
+
+/// Revit's grid for laying out text (paper metres): 1/384 inch.
+pub const ROW_UNIT: f32 = 0.0254 / 384.0;
+
+/// Characters of `row_widths.bin`, in its order (as `scripts/gen_row_widths.py` lists them).
+fn row_char(c: char) -> Option<usize> {
+    const EXTRA: [char; 12] = ['Œ', 'œ', '–', '—', '‘', '’', '“', '”', '•', '…', '‰', '€'];
+    match c as u32 {
+        i @ 32..=126 => Some(i as usize - 32),
+        i @ 160..=255 => Some(i as usize - 160 + 95),
+        _ => EXTRA.iter().position(|&e| e == c).map(|i| 191 + i),
+    }
+}
+
+/// How wide Revit counts `s` when it breaks a text into rows (1/384 inch): the sum of Windows'
+/// hinted advance widths of its font (Arial or Arial Narrow, bold, italic) at 384 dpi, the font
+/// `size` (paper metres) in whole 1/384 inch; a row fits when it is at most its box width in
+/// 1/384 inch, rounded (measured in Revit 2025: 51 characters at 17 sizes and faces, 7 of 7 row
+/// breaks). Only for breaking: Revit prints the glyphs at their nominal advances.
+/// shortcut: characters outside Latin-1 and sizes past 200/384" at their nominal width, refine if
+/// a row of them breaks wrong.
+pub fn row_width(s: &str, size: f32, bold: bool, italic: bool, font: &str) -> f32 {
+    const PMIN: usize = 4;
+    const PMAX: usize = 200;
+    const CHARS: usize = 203;
+    // [face][char][ppem] absolute advances, from the file's increments
+    static TABLE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let t = TABLE.get_or_init(|| {
+        let mut v = miniz_oxide::inflate::decompress_to_vec_zlib(include_bytes!("row_widths.bin")).expect("row_widths.bin");
+        for run in v.chunks_mut(PMAX - PMIN + 1) {
+            for i in 1..run.len() {
+                run[i] = run[i].wrapping_add(run[i - 1]);
+            }
+        }
+        v
+    });
+    let ppem = (size / ROW_UNIT).round() as usize;
+    let face = font.to_ascii_lowercase().starts_with("arial narrow") as usize * 4 + bold as usize + italic as usize * 2;
+    s.chars()
+        .map(|c| match row_char(c) {
+            Some(i) if (PMIN..=PMAX).contains(&ppem) => t[(face * CHARS + i) * (PMAX - PMIN + 1) + ppem - PMIN] as f32,
+            _ => arial_width(&c.to_string(), size, bold) / ROW_UNIT,
+        })
+        .sum()
+}
+
+/// The font size (paper metres) at which Revit measures a label's rows ([`row_width`]) for a text
+/// `height` high: a regular one at its unrounded size in whole 1/384 inch, rounded down; a bold
+/// one at its printed size, as a note. A label's row fits up to [`LABEL_SLACK`] past its box.
+/// shortcut: fitted on the 167 sheets of one model (title labels at 5 mm fit up to 1570 of 1568
+/// units, a 3 mm bold tag breaks at 566 of 568 measured regular-wise; one bold case), re-probe
+/// family labels in Revit if a label breaks wrong.
+pub fn label_row_size(height: f32, bold: bool) -> f32 {
+    if bold {
+        font_size(height)
+    } else {
+        (text_em(height) / ROW_UNIT).floor() * ROW_UNIT
+    }
+}
+
+/// How far past its box width (1/384 inch) a label's row may run: see [`label_row_size`].
+pub const LABEL_SLACK: f32 = 3.0;
 
 /// Whether Revit writes `c` in Segoe UI Symbol rather than Arial (its PDF prints it as a text
 /// of its own): the empty set and diameter signs.
@@ -881,8 +949,8 @@ fn build_dl_meshes(c: &Container, info: &container::StreamInfo, merge: bool, opt
     }
     let (r1, r2) = if streamed { ((0.03, 0.45), (0.45, 0.9)) } else { ((0.35, 0.5), (0.5, 0.9)) };
 
-    // One decoding pass over the stream.
-    let run_pass = |range: (f32, f32), stage: &str, visit: &mut dyn FnMut(Option<&str>, dl::FacePatch) -> Result<()>| -> Result<u64> {
+    // One decoding pass over the stream: its size, the documents' own appearances.
+    let run_pass = |range: (f32, f32), stage: &str, visit: &mut dyn FnMut(Option<&str>, dl::FacePatch) -> Result<()>| -> Result<(u64, std::collections::HashMap<String, [u8; 3]>)> {
         match &whole {
             Some(d) => {
                 let len = d.len().max(1);
@@ -890,14 +958,14 @@ fn build_dl_meshes(c: &Container, info: &container::StreamInfo, merge: bool, opt
                     ctl.report(range.0 + (range.1 - range.0) * (pos as f32 / len as f32), stage);
                     ctl.check()
                 };
-                dl::Decoder::default().run(d, 0, true, visit, &mut prog)?;
-                Ok(d.len() as u64)
+                let mut dec = dl::Decoder::default();
+                dec.run(d, 0, true, visit, &mut prog)?;
+                Ok((d.len() as u64, dec.doc_colors))
             }
             None => {
                 let mut sd = dl::StreamDecoder::new(ctl, visit);
                 let n = c.stream_info(info, ctl, range, stage, &mut |chunk| sd.feed(chunk))?;
-                sd.finish()?;
-                Ok(n)
+                Ok((n, sd.finish()?))
             }
         }
     };
@@ -907,6 +975,7 @@ fn build_dl_meshes(c: &Container, info: &container::StreamInfo, merge: bool, opt
     let mut keys: Vec<Option<String>> = Vec::new();
     let mut paths: Vec<Option<String>> = Vec::new();
     let mut fstats: Vec<mesh::FaceStats> = Vec::new();
+    let doc_colors;
     {
         let mut visit = |path: Option<&str>, face: dl::FacePatch| -> Result<()> {
             let key = if merge { None } else { path.map(dl::file_key) };
@@ -922,8 +991,9 @@ fn build_dl_meshes(c: &Container, info: &container::StreamInfo, merge: bool, opt
             fstats[k].add(&face);
             Ok(())
         };
-        let n = run_pass(r1, "Analyse du maillage (1/2)…", &mut visit)?;
+        let (n, c) = run_pass(r1, "Analyse du maillage (1/2)…", &mut visit)?;
         stats.raw_bytes = n;
+        doc_colors = c;
     }
     stats.pass1 = t.elapsed();
     stats.blocks = keys.len();
@@ -960,7 +1030,11 @@ fn build_dl_meshes(c: &Container, info: &container::StreamInfo, merge: bool, opt
         builders.push(mesh::MeshBuilder::new(s.vertices, s.faces, opts.edges, cluster)?);
     }
     {
-        let mut visit = |path: Option<&str>, face: dl::FacePatch| -> Result<()> {
+        let mut visit = |path: Option<&str>, mut face: dl::FacePatch| -> Result<()> {
+            // (a face without an appearance of its own takes its document's)
+            if face.color.is_none() {
+                face.color = doc_colors.get(&path.map(dl::file_key).unwrap_or_default()).copied();
+            }
             let key = if merge { None } else { path.map(dl::file_key) };
             if let Some(k) = keys.iter().position(|x| *x == key) {
                 builders[k].add_face(&face)?;
@@ -1376,6 +1450,21 @@ mod resolve_tests {
 mod text_tests {
     const MM: f32 = 0.001;
     const UNIT: f32 = 0.0254 / 384.0;
+
+    #[test]
+    fn row_widths_as_revit_measures() {
+        // Revit 2025's Width of unwrapped notes (mm) = (sum + 1) / 384" (probe_measure_out.txt)
+        let mm = |s: &str, h: f32, b: bool| (super::row_width(s, super::font_size(h / 1000.0), b, false, "Arial") + 1.0) * 25.4 / 384.0;
+        for (s, h, w) in [("ARRIVEE D'EAU", 3.0, 32.48), ("VANNE 2 VOIES DE RÉGULATION, AUTO-ÉQUILIBRANTE", 3.0, 115.23), ("sous foureau", 2.5, 20.04), ("manomètre, anti-bélier en haut du", 2.5, 51.93)] {
+            assert!((mm(s, h, false) - w).abs() < 0.006, "{s}: {} vs {w}", mm(s, h, false));
+        }
+        // a row fits at its box width rounded to 1/384" (wrapwidth tests: 32.40 mm fits, 32.35 not)
+        let fits = |s: &str, box_mm: f32| super::row_width(s, super::font_size(0.003), false, false, "Arial") <= (box_mm / 1000.0 / UNIT).round();
+        assert!(fits("ARRIVEE D'EAU", 32.40) && !fits("ARRIVEE D'EAU", 32.35));
+        // labels: a 5 mm regular one at 105/384" (title labels), a 3 mm bold one at 64 (AC-608)
+        assert_eq!((super::label_row_size(0.005, false) / UNIT).round(), 105.0);
+        assert_eq!((super::label_row_size(0.003, true) / UNIT).round(), 64.0);
+    }
 
     #[test]
     fn font_sizes_round_to_half_points() {
