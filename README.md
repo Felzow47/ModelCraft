@@ -4,6 +4,23 @@
 
 <p align="center"><img src="assets/logo/modelcraft_512.png" width="256" alt="ModelCraft logo"></p>
 
+<p align="center">
+  <a href="https://rustyard.store/apps/modelcraft/"><img src="https://rustyard.store/badge.svg" alt="Listed on Rustyard"></a>
+  <img src="https://img.shields.io/github/stars/Felzow47/ModelCraft?style=flat&color=yellow" alt="GitHub Stars"></a>
+  <img src="https://img.shields.io/github/forks/Felzow47/ModelCraft?style=flat&color=blue" alt="GitHub Forks"></a>
+  <img src="https://img.shields.io/github/issues/Felzow47/ModelCraft?style=flat&color=orange" alt="GitHub Issues"></a>
+  <img src="https://img.shields.io/github/v/release/Felzow47/ModelCraft?style=flat&color=brightgreen" alt="Latest Release"></a>
+  <img src="https://img.shields.io/github/license/Felzow47/ModelCraft?style=flat&color=lightgrey" alt="License"></a>
+  <img src="https://img.shields.io/github/last-commit/Felzow47/ModelCraft?style=flat&color=purple" alt="Last Commit">
+  <img src="https://img.shields.io/github/downloads/Felzow47/ModelCraft/total?style=flat&color=success" alt="Downloads">
+  <img src="https://img.shields.io/github/languages/code-size/Felzow47/ModelCraft?style=flat" alt="Code Size">
+  <img src="https://img.shields.io/github/actions/workflow/status/Felzow47/ModelCraft/ci.yml?style=flat" alt="Build Status">
+</p>
+
+
+
+
+
 A native, lightweight, instant viewer for **SolidWorks (`.SLDPRT` / `.SLDASM`), STEP, IGES, IFC,
 Revit (`.rvt` / `.rfa`), FBX, glTF/GLB, COLLADA, 3MF, PLY, STL, OBJ, VRML/X3D, USD, 3DS, 3DXML and
 eDrawings**, written in Rust (wgpu + egui). One `.exe` (or the `ModelCraft-Setup-0.4.0.exe`
