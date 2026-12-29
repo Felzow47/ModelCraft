@@ -1,7 +1,8 @@
 # Every push and pull request: tests on Linux and Windows. Then the full Windows build (every
 # format: OpenCascade, assimp, web-ifc cross-compiled with mingw), the installer and the portable
 # exe. On a push to main the release v<version> (version from Cargo.toml) is published with both:
-# a new version creates a new release, the same version replaces the release with the new build.
+# a new version creates a new release; a version already released is left untouched, because stores
+# (Rustyard) record the hash of its files. Raise the version in Cargo.toml to release.
 name: CI
 
 on:
@@ -112,8 +113,12 @@ jobs:
         run: |
           ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           tag="v$ver"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release delete "$tag" --yes --cleanup-tag
+          draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null || true)
+          if [ "$draft" = false ]; then
+            echo "::notice::$tag is already released: left as is. Raise the version in Cargo.toml to publish a new release."
+            exit 0
+          elif [ "$draft" = true ]; then
+            gh release delete "$tag" --yes # left by an interrupted upload, never published
           fi
           gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "ModelCraft $ver" \
             --notes "ModelCraft $ver, build of ${GITHUB_SHA::7}.
