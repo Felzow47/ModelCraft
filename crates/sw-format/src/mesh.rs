@@ -3,6 +3,33 @@
 use crate::dl::FacePatch;
 use std::collections::HashMap;
 
+/// A quick hasher for the maps of a mesh being built (small integer keys, millions of
+/// lookups); the same on every run, so that a mesh's edges come in the same order.
+#[derive(Default)]
+struct Quick(u64);
+impl std::hash::Hasher for Quick {
+    fn write(&mut self, b: &[u8]) {
+        for c in b.chunks(8) {
+            let mut v = [0; 8];
+            v[..c.len()].copy_from_slice(c);
+            self.write_u64(u64::from_le_bytes(v));
+        }
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.write_u64(v as u64);
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0 ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
+    }
+    fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64);
+    }
+    fn finish(&self) -> u64 {
+        self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(26)
+    }
+}
+type QuickMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<Quick>>;
+
 #[derive(Debug, Clone, Default)]
 pub struct TriMesh {
     pub positions: Vec<[f32; 3]>,
@@ -417,7 +444,7 @@ pub fn cluster_cell(area: f64, target: usize) -> f32 {
 pub fn build_from_triangles(positions: &[[f32; 3]], tris: &[[u32; 3]], crease_deg: f32, with_edges: bool) -> TriMesh {
     // 1. weld
     let key = |p: [f32; 3]| [p[0].to_bits(), p[1].to_bits(), p[2].to_bits()];
-    let mut weld: HashMap<[u32; 3], u32> = HashMap::with_capacity(positions.len());
+    let mut weld: QuickMap<[u32; 3], u32> = QuickMap::with_capacity_and_hasher(positions.len(), Default::default());
     let mut wpos: Vec<[f32; 3]> = Vec::with_capacity(positions.len());
     let remap: Vec<u32> = positions
         .iter()
@@ -444,12 +471,15 @@ pub fn build_from_triangles(positions: &[[f32; 3]], tris: &[[u32; 3]], crease_de
         fnrm.push(normalize(n));
     }
     // 2. edge → triangles adjacency
-    let mut emap: HashMap<(u32, u32), Vec<u32>> = HashMap::with_capacity(t.len() * 2);
+    // (sorted: the triangles of an edge follow each other)
+    let mut sides: Vec<(u32, u32, u32)> = Vec::with_capacity(t.len() * 3);
     for (ti, tr) in t.iter().enumerate() {
         for (x, y) in [(tr[0], tr[1]), (tr[1], tr[2]), (tr[2], tr[0])] {
-            emap.entry(if x < y { (x, y) } else { (y, x) }).or_default().push(ti as u32);
+            sides.push((x.min(y), x.max(y), ti as u32));
         }
     }
+    sides.sort_unstable();
+    let same = |a: &(u32, u32, u32), b: &(u32, u32, u32)| (a.0, a.1) == (b.0, b.1);
     let cos_crease = crease_deg.to_radians().cos();
     let smooth = |a: u32, b: u32| dot(fnrm[a as usize], fnrm[b as usize]) >= cos_crease;
     // 3. smooth regions (union-find over smooth manifold edges)
@@ -461,9 +491,9 @@ pub fn build_from_triangles(positions: &[[f32; 3]], tris: &[[u32; 3]], crease_de
         }
         x
     }
-    for ts in emap.values() {
-        if ts.len() == 2 && smooth(ts[0], ts[1]) {
-            let (a, b) = (find(&mut parent, ts[0]), find(&mut parent, ts[1]));
+    for ts in sides.chunk_by(same) {
+        if ts.len() == 2 && smooth(ts[0].2, ts[1].2) {
+            let (a, b) = (find(&mut parent, ts[0].2), find(&mut parent, ts[1].2));
             if a != b {
                 parent[a as usize] = b;
             }
@@ -471,7 +501,7 @@ pub fn build_from_triangles(positions: &[[f32; 3]], tris: &[[u32; 3]], crease_de
     }
     let mut region: Vec<u32> = (0..t.len() as u32).map(|i| find(&mut parent, i)).collect();
     // compact ids, order triangles by region
-    let mut ids: HashMap<u32, u32> = HashMap::new();
+    let mut ids: QuickMap<u32, u32> = QuickMap::default();
     for r in region.iter_mut() {
         let n = ids.len() as u32;
         *r = *ids.entry(*r).or_insert(n);
@@ -480,7 +510,7 @@ pub fn build_from_triangles(positions: &[[f32; 3]], tris: &[[u32; 3]], crease_de
     order.sort_by_key(|&i| region[i as usize]);
     // 4. per-region vertex split with area-weighted smooth normals inside the region
     let mut m = TriMesh::default();
-    let mut vmap: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut vmap: QuickMap<(u32, u32), u32> = QuickMap::default();
     let mut acc: Vec<[f32; 3]> = Vec::new();
     let mut last_region = u32::MAX;
     for &ti in &order {
@@ -509,10 +539,10 @@ pub fn build_from_triangles(positions: &[[f32; 3]], tris: &[[u32; 3]], crease_de
     m.face_count = m.face_start.len();
     // 5. edges: crease edges and open borders
     if with_edges {
-        for (&(x, y), ts) in &emap {
-            let feature = ts.len() != 2 || region[ts[0] as usize] != region[ts[1] as usize];
-            if feature {
-                let r = region[ts[0] as usize];
+        for ts in sides.chunk_by(same) {
+            let (x, y, first) = ts[0];
+            let r = region[first as usize];
+            if ts.len() != 2 || r != region[ts[1].2 as usize] {
                 if let (Some(&a), Some(&b)) = (vmap.get(&(r, x)), vmap.get(&(r, y))) {
                     m.edges.push(a);
                     m.edges.push(b);

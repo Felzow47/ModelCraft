@@ -282,6 +282,12 @@ file, 4 are more than 5 cm off the Revit box; `M_Chair-Desk.rfa`: 4/4.
 - Ignored shapes: integer parameter -1006205 ("Visible") = 0, or an
   `AddGeomToHostInFamEnvGStep` (8 ft × 8 ft sample host of hosted templates). The 9 / 11 flags of
   `GeomStepList` do not single out the host.
+- Nested instance: its own `m_symbolId` is a type regenerated at the sizes the host's saved type
+  gives it (its `m_refFaces` and `m_pParams`), usually a record of the project, not of the host's
+  document; `m_masterSymbolId` is the type picked. The host's parameters driving its own: its
+  `FamilyParametrizedElemParamsCell` (`m_famParamId` → `m_elemPropId`; -1006205: its visibility).
+- Flips: whether by hand (`m_flippedX`) or facing (`m_flippedY`), one flip mirrors the family's y;
+  the hand's half turn is in the stored placement (reference faces of every flipped instance).
 - Placement: per solid; the solids whose placed box falls in the instance's Revit box are kept if
   they cover it (≥ 60 % of each side ≥ 10 cm), otherwise uniform scaling about the insertion
   point (median ratio 0.1 to 10, sides within 8 %), otherwise per-axis stretching (axis-aligned

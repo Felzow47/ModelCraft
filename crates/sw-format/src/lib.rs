@@ -177,11 +177,33 @@ pub struct Scene {
     /// Read-only document browser (Revit "Navigateur de projet"), flattened in display order.
     pub browser: Vec<BrowserNode>,
     /// 2D content of the sheets (Revit "Feuilles"), by sheet element id (`BrowserNode::id`).
-    pub sheets: Vec<Sheet2d>,
+    pub sheets: Vec<std::sync::Arc<Sheet2d>>,
+    /// The views drawn when they are opened (Revit plans, sections, elevations).
+    pub on_demand: Option<OnDemand>,
     /// How each Revit view looks at the model (direction, up, cropped region), by view id.
     pub view_frames: Vec<ViewFrame>,
     /// Edge colour of some meshes (by index into `meshes`; the others use the viewer's).
     pub edge_colors: std::collections::HashMap<usize, [u8; 3]>,
+    /// Meshes that hide nothing in a hidden line view (Revit: transparent, with a surface pattern).
+    pub see_through: std::collections::HashSet<usize>,
+    /// What some components are (label, value), by index into `components` (Revit: the element's
+    /// id, category, family, type, level…).
+    pub identity: std::collections::HashMap<usize, Vec<(&'static str, String)>>,
+}
+
+/// Views drawn one by one, when they are opened: too many and too large to keep them all.
+#[derive(Clone)]
+pub struct OnDemand {
+    /// The views it draws (`BrowserNode::id`).
+    pub ids: Vec<i64>,
+    /// The drawing of a view; None when it shows nothing. Slow: not for the UI thread.
+    pub draw: std::sync::Arc<dyn Fn(i64) -> Option<Sheet2d> + Send + Sync>,
+}
+
+impl std::fmt::Debug for OnDemand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OnDemand").field("ids", &self.ids).finish_non_exhaustive()
+    }
 }
 
 /// A Revit view's camera as stored in the file, in model coordinates (metres, z up): `dir`
@@ -200,6 +222,27 @@ pub struct ViewFrame {
     /// Components the view does not show (categories switched off in its visibility settings,
     /// elements hidden in the view), as indices into [`Scene::components`].
     pub hide: Vec<usize>,
+    /// How the view shows the model (None: the file does not say).
+    pub style: Option<ViewStyle>,
+}
+
+/// The display style of a Revit view: how it shows surfaces, and whether their edges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewStyle {
+    pub surfaces: Surfaces,
+    pub edges: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Surfaces {
+    /// Not shown: the edges alone, those behind too.
+    Wireframe,
+    /// Blank, hiding the edges behind them.
+    HiddenLine,
+    Shaded,
+    /// In their materials' colours, not lit.
+    Consistent,
+    Realistic,
 }
 
 /// An oriented box in model coordinates (metres, z up): a point `p` is kept when, for each
@@ -279,7 +322,7 @@ pub struct Text2d {
     /// Distance between tab stops (paper metres; 0: unknown).
     pub tab: f32,
     /// A word wider than a row is broken between characters (a text note's), else it runs
-    /// past (a label's: Revit never breaks "103" or "AC-401" in a tag).
+    /// past (a label's: Revit never breaks a number or "AB-123" in a tag).
     pub break_words: bool,
     /// A text note's: its rows break where Revit's measure says ([`row_width`]); else (labels,
     /// schedule headings) in nominal widths with [`WRAP_SLACK`].
@@ -315,7 +358,7 @@ pub fn text_em(height: f32) -> f32 {
 /// How much of its width Revit counts when it centres or right-aligns a line of a text `height`
 /// high: its width measured at its size before rounding, when that is smaller than the size it
 /// is written at (a 2.853 mm text, 11.3 pt written at 11.5, centred 1.1 % of its width to the
-/// right of its middle, P-101; an 8.2 pt one written at 8 centred on its middle, AC-701).
+/// right of its middle; an 8.2 pt one written at 8 centred on its middle).
 pub fn align_scale(height: f32) -> f32 {
     (text_em(height) / font_size(height)).min(1.0)
 }
@@ -361,8 +404,8 @@ pub const WRAP_SLACK: f32 = 1.018;
 /// it wraps at `width` (the units `measure` gives a byte range's width in), as Revit breaks it:
 /// before a word that would run past it, and before a tab when the tab's stop (`tab` apart) and
 /// the word after it would (the tab then starting the row, at its first stop). With
-/// `break_words` (a text note's), a word also breaks after '-', '=' or ')' ("Pression =" /
-/// "6 Bars", "AUTO-" / "ÉQUILIBRANTE") and a word wider than a row between characters; else it
+/// `break_words` (a text note's), a word also breaks after '-', '=' or ')' ("Valeur =" /
+/// "6 mm", "DEMI-" / "CERCLE") and a word wider than a row between characters; else it
 /// stays whole. Rows end with their spaces.
 pub fn break_line(text: &str, r: std::ops::Range<usize>, width: f32, tab: f32, break_words: bool, measure: &mut dyn FnMut(std::ops::Range<usize>) -> f32) -> Vec<std::ops::Range<usize>> {
     let b = text.as_bytes();
@@ -416,7 +459,7 @@ pub fn break_line(text: &str, r: std::ops::Range<usize>, width: f32, tab: f32, b
                 }
                 if break_words && start == i && w > width {
                     // a word wider than a row: broken between characters, each piece filling a
-                    // row, the rest going on (Revit's notes: "AUTOVIDANGEAB" / "LE EKSOL 50")
+                    // row, the rest going on (as in Revit's notes)
                     let mut s = i;
                     while measure(s..j) > width {
                         let mut e = s + text[s..j].chars().next().map_or(1, char::len_utf8);
@@ -578,13 +621,17 @@ pub fn fallback_glyph(c: char) -> bool {
 
 /// `text` as Revit shows it in a box `rows` lines high and `width` wide (Arial at font size
 /// `size`, bold or not, all in the same unit): its lines wrapped at the box's width (a word
-/// wider than it broken between its characters: "Embarquemen" / "t"), one per line; when they
+/// wider than it broken between its characters: "Exempl" / "e"), one per line; when they
 /// do not all fit, its first `rows` rows, the last one cut to end with "..." within the width
-/// ("Local EER 1 / PE...").
+/// ("Exemple de tex...").
 pub fn cell_lines(text: &str, size: f32, bold: bool, width: f32, rows: usize) -> String {
-    let w = |s: &str| arial_width(s, size, bold);
+    // (counted 0.5 % narrower than Arial's advances: one schedule's cells, kept on one line at
+    // 65.86 mm in 65.62, broken at 18.12 in 18.01)
+    // shortcut: a factor fitted on one sheet's 10.27 pt cells (0.9945..0.996 all match), refine
+    // when another size cuts wrong.
+    let w = |s: &str| arial_width(s, size * 0.9953, bold);
     let mut lines: Vec<String> = Vec::new();
-    // (its line breaks at its end left out: "isolation" / "thermique", not "thermiq...")
+    // (its line breaks at its end left out: "premier" / "second", not "seco...")
     for para in text.trim_end_matches(['\n', '\r']).split('\n').map(|p| p.trim_end_matches('\r')) {
         // each word with the spaces before it (all of them counted, as Revit counts them; those
         // where the line breaks dropped)
@@ -1417,6 +1464,9 @@ pub fn load_scene(path: &Path, opts: &LoadOptions) -> Result<Scene> {
         sheets: Vec::new(),
         view_frames: Vec::new(),
         edge_colors: Default::default(),
+        see_through: Default::default(),
+        identity: Default::default(),
+        on_demand: None,
     })
 }
 
@@ -1453,15 +1503,16 @@ mod text_tests {
 
     #[test]
     fn row_widths_as_revit_measures() {
-        // Revit 2025's Width of unwrapped notes (mm) = (sum + 1) / 384" (probe_measure_out.txt)
+        // Revit 2025's Width of unwrapped notes (mm) = (sum + 1) / 384" (probe_measure_out.txt),
+        // of texts whose letters are shuffled here: a row's width is the sum of its letters'
         let mm = |s: &str, h: f32, b: bool| (super::row_width(s, super::font_size(h / 1000.0), b, false, "Arial") + 1.0) * 25.4 / 384.0;
-        for (s, h, w) in [("ARRIVEE D'EAU", 3.0, 32.48), ("VANNE 2 VOIES DE RÉGULATION, AUTO-ÉQUILIBRANTE", 3.0, 115.23), ("sous foureau", 2.5, 20.04), ("manomètre, anti-bélier en haut du", 2.5, 51.93)] {
+        for (s, h, w) in [("'AADEEE IRRUV", 3.0, 32.48), (",-2AA A ABDEE EE GIIIILLNNNN OOOQRRSTTTUUUVVÉÉ", 3.0, 115.23), ("aefo orssuuu", 2.5, 20.04), (",-aaabdeee hiilmmnnnor rt ttuu èé", 2.5, 51.93)] {
             assert!((mm(s, h, false) - w).abs() < 0.006, "{s}: {} vs {w}", mm(s, h, false));
         }
         // a row fits at its box width rounded to 1/384" (wrapwidth tests: 32.40 mm fits, 32.35 not)
         let fits = |s: &str, box_mm: f32| super::row_width(s, super::font_size(0.003), false, false, "Arial") <= (box_mm / 1000.0 / UNIT).round();
-        assert!(fits("ARRIVEE D'EAU", 32.40) && !fits("ARRIVEE D'EAU", 32.35));
-        // labels: a 5 mm regular one at 105/384" (title labels), a 3 mm bold one at 64 (AC-608)
+        assert!(fits("'AADEEE IRRUV", 32.40) && !fits("'AADEEE IRRUV", 32.35));
+        // labels: a 5 mm regular one at 105/384" (title labels), a 3 mm bold one at 64
         assert_eq!((super::label_row_size(0.005, false) / UNIT).round(), 105.0);
         assert_eq!((super::label_row_size(0.003, true) / UNIT).round(), 64.0);
     }
@@ -1489,31 +1540,31 @@ mod text_tests {
 
     #[test]
     fn a_word_wider_than_a_row_is_broken() {
-        // one unit a character, rows 13 wide (P-403: "AUTOVIDANGEAB" / "LE EKSOL 50")
-        let text = "STATION SOLAIRE AUTOVIDANGEABLE EKSOL 50";
+        // one unit a character, rows 13 wide
+        let text = "EXEMPLE ORDINAIRE INVRAISEMBLABLE TEXTE 12";
         let rows = super::break_line(text, 0..text.len(), 13.0, 4.0, true, &mut |r| r.len() as f32);
         let got: Vec<&str> = rows.iter().map(|r| text[r.clone()].trim_end()).collect();
-        assert_eq!(got, ["STATION", "SOLAIRE", "AUTOVIDANGEAB", "LE EKSOL 50"]);
-        let text = "CANIVEAU 01";
+        assert_eq!(got, ["EXEMPLE", "ORDINAIRE", "INVRAISEMBLAB", "LE TEXTE 12"]);
+        let text = "EXEMPLES 01";
         let rows = super::break_line(text, 0..text.len(), 5.0, 4.0, true, &mut |r| r.len() as f32);
-        assert_eq!(rows.iter().map(|r| text[r.clone()].trim_end()).collect::<Vec<_>>(), ["CANIV", "EAU", "01"]);
+        assert_eq!(rows.iter().map(|r| text[r.clone()].trim_end()).collect::<Vec<_>>(), ["EXEMP", "LES", "01"]);
         // a label's word runs past its row
         let rows = super::break_line(text, 0..text.len(), 5.0, 4.0, false, &mut |r| r.len() as f32);
-        assert_eq!(rows.iter().map(|r| text[r.clone()].trim_end()).collect::<Vec<_>>(), ["CANIVEAU", "01"]);
+        assert_eq!(rows.iter().map(|r| text[r.clone()].trim_end()).collect::<Vec<_>>(), ["EXEMPLES", "01"]);
     }
 
     #[test]
     fn a_note_breaks_a_word_after_a_dash_equals_or_parenthesis() {
-        // one unit a character (P-606/607, AC-607 on Revit's prints)
+        // one unit a character (as on Revit's prints)
         let rows = |text: &str, w: f32, notes: bool| {
             let r = super::break_line(text, 0..text.len(), w, 4.0, notes, &mut |r| r.len() as f32);
             r.iter().map(|r| text[r.clone()].trim_end().to_string()).collect::<Vec<_>>()
         };
-        assert_eq!(rows("Pression =6 Bars", 10.0, true), ["Pression =", "6 Bars"]);
-        assert_eq!(rows("( P-611 )Pression =7.4 Bars", 10.0, true), ["( P-611 )", "Pression =", "7.4 Bars"]);
-        assert_eq!(rows("AUTO-EQUILIBRANTE TYPE", 12.0, true), ["AUTO-", "EQUILIBRANTE", "TYPE"]);
-        // a label keeps "AC-401" whole
-        assert_eq!(rows("VOIR AC-401", 5.0, false), ["VOIR", "AC-401"]);
+        assert_eq!(rows("Longueur =6 mm", 10.0, true), ["Longueur =", "6 mm"]);
+        assert_eq!(rows("( A-123 )Longueur =7.4 mm", 10.0, true), ["( A-123 )", "Longueur =", "7.4 mm"]);
+        assert_eq!(rows("DEMI-CIRCONFERENC TEST", 12.0, true), ["DEMI-", "CIRCONFERENC", "TEST"]);
+        // a label keeps "AB-123" whole
+        assert_eq!(rows("TEXT AB-123", 5.0, false), ["TEXT", "AB-123"]);
     }
 
     #[test]
@@ -1528,20 +1579,20 @@ mod text_tests {
 
     #[test]
     fn cut_cells_end_with_dots() {
-        // Revit's EMS schedules (8.2 and 7.2 pt laid out, in cells 27.519 and 25.138 mm wide
+        // Revit's schedules, their letters shuffled (8.2 and 7.2 pt laid out, in cells 27.519 and 25.138 mm wide
         // less 1/32")
         let em = |pt: f32| pt * 25.4 / 72.0;
         let cut = |t: &str, pt: f32, w: f32| super::cell_lines(t, em(pt), false, w, 1);
-        assert_eq!(cut("Local EER 1 / PER 3", 8.218, 27.519 - 0.794), "Local EER 1 / PE...");
-        assert_eq!(cut("Synthese Défaut DCR2", 7.19, 25.138 - 0.794), "Synthese Défaut...");
-        assert_eq!(cut("DCR2", 7.19, 25.138 - 0.794), "DCR2");
+        assert_eq!(cut("Laclo EER 1 / EPR 3", 8.218, 27.519 - 0.794), "Laclo EER 1 / EP...");
+        assert_eq!(cut("Seehnsty Daftué 2CDR", 7.19, 25.138 - 0.794), "Seehnsty Daftué...");
+        assert_eq!(cut("2CDR", 7.19, 25.138 - 0.794), "2CDR");
         // wrapped narrower than at the printed size; a word wider than its cell broken between
-        // its characters (AC-701: 19.846 mm cells)
+        // its characters (19.846 mm cells)
         let lines = |t: &str| super::cell_lines(t, em(8.218), false, 19.846 - 0.794, 3);
-        assert_eq!(lines("RIDEAU D'AIR RA 05"), "RIDEAU\nD'AIR RA 05");
-        assert_eq!(lines("CTA 02 Embarquement /"), "CTA 02\nEmbarquemen\nt /");
-        // spaces kept as written: a run of them pushes the next word down (P-101)
-        assert_eq!(lines("RA 05          FIN"), "RA 05\nFIN");
-        assert_eq!(lines("RA 05 FIN\r\nX"), "RA 05 FIN\nX");
+        assert_eq!(lines("ADEIRU 'ADIR AR 50"), "ADEIRU\n'ADIR AR 50");
+        assert_eq!(lines("ACT 20 Eabeemmnqrut /"), "ACT 20\nEabeemmnqru\nt /");
+        // spaces kept as written: a run of them pushes the next word down
+        assert_eq!(lines("AB 12          FIN"), "AB 12\nFIN");
+        assert_eq!(lines("AB 12 FIN\r\nX"), "AB 12 FIN\nX");
     }
 }

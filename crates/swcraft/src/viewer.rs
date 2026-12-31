@@ -5,12 +5,13 @@ use crate::document::{DocState, Document, FaceSel, GizmoDrag, Handle, PivotMode,
 use crate::i18n::{tr, trf};
 use crate::measure::{self, Measure, Tool};
 use crate::render::{Light, LineVertex, Renderer, ViewSettings};
-use crate::settings::{Background, NavStyle, Settings};
+use crate::settings::{Background, Lighting, NavStyle, Settings};
 use crate::theme::{self, Tokens};
 use crate::{icons, widgets};
 use eframe::wgpu;
 use egui::{vec2, Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke};
 use glam::{Mat4, Vec2 as GVec2, Vec3};
+use sw_format::Surfaces;
 
 pub struct Gfx<'a> {
     pub rs: &'a egui_wgpu::RenderState,
@@ -567,7 +568,7 @@ pub fn viewport(ui: &mut egui::Ui, doc: &mut Document, st: &Settings, gfx: Gfx<'
     let resp = ui.allocate_rect(rect, Sense::click_and_drag());
 
     if let Some(row) = doc.view_ctx.filter(|&r| doc.view_is_flat(r)) {
-        sheet_view(ui, doc, rect, row, &resp);
+        sheet_view(ui, doc, rect, row, &resp, gfx.rs);
         loading_overlay(ui, doc, rect, cmds);
         return;
     }
@@ -782,13 +783,14 @@ pub fn viewport(ui: &mut egui::Ui, doc: &mut Document, st: &Settings, gfx: Gfx<'
         view_proj: vp,
         view,
         ortho: doc.camera.ortho,
-        edges: st.edges,
+        faces: doc.style().is_none_or(|v| v.surfaces != Surfaces::Wireframe),
+        edges: doc.edges_on(st.edges),
         edge_width: st.edge_width,
         edge_color: { let c = c32(st.edge_color); [c[0], c[1], c[2], 0.82] },
         base_color: c32(st.base_color),
         bg_top,
         bg_bottom,
-        light: Light::preset(st.lighting),
+        light: Light::preset(lighting(doc.style(), st.lighting)),
         section: doc.section_plane(),
         view_clip: doc.active_view_clip(),
         // Revit shows what a view cuts as dark poché; the section tool keeps the accent colour
@@ -857,7 +859,8 @@ pub fn viewport(ui: &mut egui::Ui, doc: &mut Document, st: &Settings, gfx: Gfx<'
         let g = ui.painter().layout_no_wrap(format!("{} : {label}", tr("Vue")), theme::medium(12.5), t.text);
         let clips = doc.view_clip.is_some() || !doc.view_hide.is_empty();
         let flat = doc.view_switchable();
-        let extra = if clips { 24.0 } else { 0.0 } + if flat { 30.0 } else { 0.0 };
+        let styled = doc.view_style.is_some();
+        let extra = if clips { 24.0 } else { 0.0 } + if flat { 30.0 } else { 0.0 } + if styled { 24.0 } else { 0.0 };
         let chip = Rect::from_min_size(rect.left_top() + vec2(12.0, 12.0), vec2(g.size().x + 44.0 + extra, 26.0));
         ui.painter().rect(chip, CornerRadius::same(13), t.card.gamma_multiply(0.94), Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
         ui.painter().galley(egui::pos2(chip.left() + 12.0, chip.center().y - g.size().y * 0.5), g, t.text);
@@ -886,6 +889,18 @@ pub fn viewport(ui: &mut egui::Ui, doc: &mut Document, st: &Settings, gfx: Gfx<'
                 doc.sheet_cam = (1.0, egui::Vec2::ZERO);
             }
         }
+        if styled {
+            // the view's display style, or the viewer's own settings (a 3D view: no 2D switch)
+            let at = Rect::from_center_size(egui::pos2(chip.right() - if clips { 63.0 } else { 39.0 }, chip.center().y), vec2(18.0, 18.0));
+            let on = !doc.view_style_off;
+            let tip = if on { tr("Afficher avec mes réglages (éclairage, arêtes)") } else { tr("Appliquer le style d'affichage de la vue") };
+            let sr = ui.interact(at, egui::Id::new(("view-style", doc.id)), Sense::click()).on_hover_text(tip);
+            icons::paint(ui, at, "palette", 13.0, if on { t.accent } else if sr.hovered() { t.text } else { t.text_muted });
+            if sr.clicked() {
+                doc.view_style_off = on;
+                doc.instances_dirty = true;
+            }
+        }
         if cr.clicked() {
             doc.leave_view();
         }
@@ -894,6 +909,15 @@ pub fn viewport(ui: &mut egui::Ui, doc: &mut Document, st: &Settings, gfx: Gfx<'
     // ---- context menu
     resp.context_menu(|ui| viewport_menu(ui, doc, st, cmds));
     loading_overlay(ui, doc, rect, cmds);
+}
+
+/// The light a view's display style is shown with, `own` without one.
+/// shortcut: a realistic view as a shaded one, until the materials' render appearances are read.
+fn lighting(style: Option<sw_format::ViewStyle>, own: Lighting) -> Lighting {
+    match style.map(|v| v.surfaces) {
+        Some(Surfaces::HiddenLine | Surfaces::Consistent) => Lighting::Flat,
+        _ => own,
+    }
 }
 
 // ---- move gizmo -------------------------------------------------------------------------
@@ -1684,7 +1708,7 @@ fn toolbar(ui: &mut egui::Ui, rect: Rect, doc: &mut Document, st: &Settings, cmd
         ("maximize", false, tr("Ajuster à l'écran"), "view.fit"),
         ("scan-search", false, tr("Cadrer la sélection"), "view.frame_selected"),
         ("cuboid", doc.camera.ortho, tr("Projection orthographique"), "view.ortho"),
-        ("pen-line", st.edges, tr("Arêtes"), "view.edges"),
+        ("pen-line", doc.edges_on(st.edges), tr("Arêtes"), "view.edges"),
         ("scan", doc.show_bbox, tr("Boîte englobante"), "view.bbox"),
         ("scissors", doc.section.is_some(), tr("Plan de coupe"), "view.section"),
         ("boxes", doc.explode_panel, tr("Vue éclatée"), "view.explode"),
@@ -1857,7 +1881,7 @@ fn viewport_menu(ui: &mut egui::Ui, doc: &mut Document, st: &Settings, cmds: &mu
         }
     });
     ui.separator();
-    for (id, on) in [("view.ortho", doc.camera.ortho), ("view.edges", st.edges), ("view.bbox", doc.show_bbox), ("view.section", doc.section.is_some()), ("view.grid", st.show_grid)] {
+    for (id, on) in [("view.ortho", doc.camera.ortho), ("view.edges", doc.edges_on(st.edges)), ("view.bbox", doc.show_bbox), ("view.section", doc.section.is_some()), ("view.grid", st.show_grid)] {
         let c = crate::commands::get(id);
         if widgets::menu_check(ui, on, tr(c.label), &sc(id)).clicked() {
             cmds.push(id);
@@ -2004,16 +2028,22 @@ fn explode_row(ui: &mut egui::Ui, doc: &mut Document) {
 /// A sheet (or drafting view, legend, schedule) opened from the project browser: shown flat,
 /// like Revit's sheet view. A sheet whose 2D content was read (title block, placed views,
 /// texts) is drawn from it; otherwise the frame and title, plus the preview saved in the file.
-fn sheet_view(ui: &mut egui::Ui, doc: &mut Document, rect: Rect, row: usize, resp: &egui::Response) {
+fn sheet_view(ui: &mut egui::Ui, doc: &mut Document, rect: Rect, row: usize, resp: &egui::Response, rs: &egui_wgpu::RenderState) {
     use sw_format::BrowserKind as K;
     let t = Tokens::get(ui.ctx());
     let Some(r) = doc.scene.as_ref().and_then(|s| s.browser.get(row)).cloned() else { return };
-    if doc.scene.as_ref().is_some_and(|s| s.sheets.iter().any(|x| x.id == r.id)) {
-        sheet_2d(ui, doc, rect, &r, resp);
+    let drawable = doc.has_drawing(r.id);
+    if let Some(sh) = doc.drawing(r.id, ui.ctx(), rs) {
+        sheet_2d(ui, doc, rect, &r, &sh, resp);
         return;
     }
     let p = ui.painter_at(rect);
     p.rect_filled(rect, CornerRadius::ZERO, t.pasteboard);
+    if drawable {
+        ui.put(Rect::from_center_size(rect.center(), vec2(28.0, 28.0)), egui::Spinner::new().size(28.0).color(t.accent));
+        p.text(rect.center() + vec2(0.0, 28.0), Align2::CENTER_TOP, tr("Dessin de la vue…"), theme::regular(12.5), t.text_muted);
+        return;
+    }
     let label = browser_label(&r.label, r.kind);
     // paper: landscape ISO A ratio, or the saved preview's ratio
     let ratio = doc.preview.as_ref().filter(|_| r.start).map(|x| x.size_vec2()).map(|s| s.x / s.y.max(1.0)).filter(|k| (0.3..4.0).contains(k)).unwrap_or(std::f32::consts::SQRT_2);
@@ -2061,12 +2091,11 @@ fn sheet_view(ui: &mut egui::Ui, doc: &mut Document, rect: Rect, row: usize, res
     }
 }
 
-/// A Revit sheet drawn from its 2D content (`Scene.sheets`): paper, title block lines and
+/// A Revit sheet drawn from its 2D content (`Document::drawing`): paper, title block lines and
 /// texts, placed views (model edges or their rendered image). Wheel zooms, drag pans,
 /// double-click on a placed view opens it (as in Revit), double-click elsewhere refits.
-fn sheet_2d(ui: &mut egui::Ui, doc: &mut Document, rect: Rect, r: &sw_format::BrowserNode, resp: &egui::Response) {
+fn sheet_2d(ui: &mut egui::Ui, doc: &mut Document, rect: Rect, r: &sw_format::BrowserNode, sh: &sw_format::Sheet2d, resp: &egui::Response) {
     let t = Tokens::get(ui.ctx());
-    let Some(sh) = doc.scene.as_ref().and_then(|s| s.sheets.iter().find(|x| x.id == r.id)).cloned() else { return };
     let p = ui.painter_at(rect);
     p.rect_filled(rect, CornerRadius::ZERO, t.pasteboard);
     let e = sh.extent;
@@ -2122,6 +2151,14 @@ fn sheet_2d(ui: &mut egui::Ui, doc: &mut Document, rect: Rect, r: &sw_format::Br
         }
     };
     draw_images(false);
+    // filled regions, model edges and annotations: from the GPU's own buffers, by egui (slow for
+    // the largest) when it refused them
+    let gpu = doc.sheet_gpu.get(&sh.id).cloned().flatten();
+    let by_egui = if gpu.is_some() { &Default::default() } else { sh };
+    if let Some(gpu) = gpu {
+        let center = [c.x - rect.left(), c.y - rect.top()];
+        p.add(egui_wgpu::Callback::new_paint_callback(rect, crate::sheet_gpu::SheetPaint { gpu, mid, center, size: rect.size().into(), scale: s }));
+    }
     // filled regions (solid fills) under the lines; a masking region's among them, over the
     // strokes before its own
     let draw_fill = |f: &sw_format::Fill2d| {
@@ -2142,22 +2179,22 @@ fn sheet_2d(ui: &mut egui::Ui, doc: &mut Document, rect: Rect, r: &sw_format::Br
             p.add(egui::Shape::mesh(mesh));
         }
     };
-    for f in sh.fills.iter().filter(|f| f.under.is_none()) {
+    for f in by_egui.fills.iter().filter(|f| f.under.is_none()) {
         draw_fill(f);
     }
-    let mut masks: Vec<&sw_format::Fill2d> = sh.fills.iter().filter(|f| f.under.is_some()).collect();
+    let mut masks: Vec<&sw_format::Fill2d> = by_egui.fills.iter().filter(|f| f.under.is_some()).collect();
     masks.sort_by_key(|f| f.under);
     let mut mi = 0;
     // model edges of the placed views, thin
     let fine = Stroke::new((s * 0.00018).clamp(1.0, 1.2), thin);
-    for seg in &sh.fine {
+    for seg in &by_egui.fine {
         let (a, b) = (to(seg[0]), to(seg[1]));
         if vis.intersects(Rect::from_two_pos(a, b)) {
             p.line_segment([a, b], fine);
         }
     }
     // annotations with their line weight and colour (detail lines, hatches, dimensions, tags)
-    for (i, st) in sh.strokes.iter().enumerate() {
+    for (i, st) in by_egui.strokes.iter().enumerate() {
         while mi < masks.len() && masks[mi].under.is_some_and(|u| u <= i) {
             draw_fill(masks[mi]);
             mi += 1;
@@ -2659,6 +2696,15 @@ pub fn info_panel(ui: &mut egui::Ui, doc: &mut Document, st: &Settings, cmds: &m
                 if !c.path.is_empty() && c.path != c.name {
                     ui.label(egui::RichText::new(&c.path).font(theme::regular(11.0)).color(t.text_faint));
                 }
+                // (a part of an element: what the element is)
+                if let Some(rows) = s.identity.get(&i).or_else(|| s.identity.get(&c.parent?)) {
+                    for (k, v) in rows {
+                        ui.label(egui::RichText::new(prop_label(k)).font(theme::regular(11.5)).color(t.text_muted));
+                        ui.add(egui::Label::new(egui::RichText::new(if *k == "Catégorie" { category_name(v) } else { v.clone() }).font(theme::medium(12.5)).color(t.text)).wrap());
+                        ui.add_space(3.0);
+                    }
+                    ui.separator();
+                }
                 if let Some(mi) = c.mesh {
                     let m = &s.meshes[mi].mesh;
                     let w = doc.display[i];
@@ -2860,6 +2906,14 @@ fn comp_name(n: &str) -> String {
     match n {
         "Hors niveau" => tr("Hors niveau").into(),
         _ => n.to_string(),
+    }
+}
+
+/// A model category (named by the Revit reader) in the current language.
+fn category_name(fr: &str) -> String {
+    match crate::i18n::current() {
+        crate::i18n::Lang::Fr => fr.to_string(),
+        crate::i18n::Lang::En => crate::i18n::tr_str(&craft_formats::rvt_browser::label_en(fr)),
     }
 }
 

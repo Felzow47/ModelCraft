@@ -24,6 +24,7 @@ mod platform;
 mod render;
 mod script;
 mod settings;
+mod sheet_gpu;
 mod theme;
 mod update;
 mod viewer;

@@ -493,8 +493,14 @@ impl App {
                 }
             }
             "view.edges" => {
-                st.edges = !st.edges;
-                self.settings_dirty = true;
+                // (a view's own edges while its style is shown, else the settings')
+                match self.active.and_then(|i| self.docs.get_mut(i)).filter(|d| d.style().is_some()).and_then(|d| d.view_style.as_mut()) {
+                    Some(v) => v.edges = !v.edges,
+                    None => {
+                        st.edges = !st.edges;
+                        self.settings_dirty = true;
+                    }
+                }
             }
             "view.grid" => {
                 st.show_grid = !st.show_grid;
@@ -1023,7 +1029,16 @@ impl eframe::App for App {
             Some(i) if i < self.docs.len() => crate::chrome::document_view(self, ui, i),
             _ => crate::home::show(self, ui),
         }
+        let display = |s: &Settings| (s.lighting, s.edges);
+        let before = display(&self.settings);
         crate::dialogs::show(self, &ctx);
+        if display(&self.settings) != before {
+            // light or edges set by hand: shown, whatever the opened view's style
+            for d in &mut self.docs {
+                d.view_style_off = true;
+                d.instances_dirty = true;
+            }
+        }
         crate::palette::show(self, &ctx);
         crate::chrome::toast(self, &ctx);
         crate::chrome::drop_overlay(&ctx);

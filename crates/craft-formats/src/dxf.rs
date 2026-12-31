@@ -769,7 +769,7 @@ pub fn load(path: &Path, data: &[u8]) -> Result<Scene, String> {
     let mut scene = crate::empty_scene(path, "DXF");
     let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     scene.browser = vec![BrowserNode { label: name, depth: 0, kind: BrowserKind::Sheet, id: 1, start: true }];
-    scene.sheets = vec![out];
+    scene.sheets = vec![out.into()];
     scene.properties.push(("Unité".into(), format!("{} m", unit)));
     Ok(scene)
 }

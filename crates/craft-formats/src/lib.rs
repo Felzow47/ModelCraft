@@ -23,6 +23,31 @@ pub mod det {
     pub type HashMap<K, V> = std::collections::HashMap<K, V, Fixed>;
     pub type HashSet<T> = std::collections::HashSet<T, Fixed>;
 }
+/// `f(0)`, `f(1)`… up to `n`, worked out by several threads, in order.
+pub(crate) fn par_map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        let mut got = Vec::new();
+        loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if i >= n {
+                return got;
+            }
+            got.push((i, f(i)));
+        }
+    };
+    let threads = std::thread::available_parallelism().map_or(1, |t| t.get()).min(16).min(n);
+    let mut all = std::thread::scope(|sc| {
+        let hs: Vec<_> = (1..threads).filter_map(|_| std::thread::Builder::new().spawn_scoped(sc, work).ok()).collect();
+        let mut all = work();
+        for h in hs {
+            all.extend(h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+        }
+        all
+    });
+    all.sort_unstable_by_key(|x| x.0);
+    all.into_iter().map(|x| x.1).collect()
+}
 pub mod rvt;
 pub mod rvt_browser;
 pub mod rvt_geom;
@@ -31,7 +56,11 @@ pub mod rvt_shape;
 pub mod rvt_annot;
 pub mod rvt_sheet;
 pub mod rvt_csg;
+pub mod rvt_formula;
 pub(crate) mod rvt_hlr;
+pub(crate) mod rvt_ident;
+pub(crate) mod rvt_params;
+pub(crate) mod rvt_schedule;
 pub mod stl;
 pub mod tds;
 pub mod xml3d;
@@ -253,6 +282,9 @@ pub fn empty_scene(path: &Path, format: &'static str) -> Scene {
         sheets: Vec::new(),
         view_frames: Vec::new(),
         edge_colors: Default::default(),
+        see_through: Default::default(),
+        identity: Default::default(),
+        on_demand: None,
     }
 }
 
@@ -275,6 +307,13 @@ pub const IDENTITY: [f32; 16] = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.,
 
 pub fn stem(path: &Path) -> String {
     path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+#[cfg(test)]
+#[test]
+fn par_map_keeps_order() {
+    assert_eq!(par_map(1000, |i| i * 2), (0..1000).map(|i| i * 2).collect::<Vec<_>>());
+    assert!(par_map(0, |i| i).is_empty());
 }
 
 /// Column-major 4x4 multiply (a × b).

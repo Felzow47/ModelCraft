@@ -39,7 +39,7 @@ use crate::det::HashMap;
 type V3 = [f64; 3];
 type P2 = [f64; 2];
 
-pub(crate) const CLASSES: [&str; 25] = [
+pub(crate) const CLASSES: [&str; 26] = [
     "ParamElemFamily",
     "ParamElemExternal",
     "ParamElemProject",
@@ -65,6 +65,7 @@ pub(crate) const CLASSES: [&str; 25] = [
     "LevelRoomPlan",
     "UnitsElem",
     "SpotElevationStyle",
+    "MaterialElem",
 ];
 
 /// An element's own graphics in a view (its lines' colour, pen, pattern; its fill's colour),
@@ -75,6 +76,23 @@ pub(crate) struct LineOver {
     pub pen: Option<i64>,
     pub pattern: Option<i64>,
     pub fill: Option<[u8; 3]>,
+    pub halftone: bool,
+}
+
+impl LineOver {
+    /// A line of colour `own` as it is drawn: in the colour set, toned down in halftone.
+    pub(crate) fn line(&self, own: [u8; 3]) -> [u8; 3] {
+        self.tone(self.color.unwrap_or(own))
+    }
+
+    /// Likewise a fill.
+    pub(crate) fn filled(&self, own: [u8; 3]) -> [u8; 3] {
+        self.tone(self.fill.unwrap_or(own))
+    }
+
+    pub(crate) fn tone(&self, c: [u8; 3]) -> [u8; 3] {
+        if self.halftone { crate::rvt_sheet::halftone(c) } else { c }
+    }
 }
 
 /// A dimension's flags (`m_flags`) marking a constraint (a lock kept from a dimension, shown
@@ -89,6 +107,8 @@ const EXT_GAP: f64 = 1.5 / 304.8;
 const EXT_OVER: f64 = 2.0 / 304.8;
 /// Most hatch lines drawn for one filled region.
 const MAX_HATCH: usize = 4000;
+/// Revit's own solid fill, named by this id where no fill pattern element is.
+pub(crate) const SOLID_FILL: i64 = -6000010;
 
 /// A tick mark or arrowhead (`LeaderStyle`): `m_tickType` 8 = arrow (0 = diagonal),
 /// `m_arrowFilled`, `m_arrowClosed`, width angle (parameter -1006426, radians) and size on
@@ -100,6 +120,9 @@ struct Mark {
     closed: bool,
     angle: f64,
     size: f64,
+    /// a diagonal tick's own category (the dimension type's `m_tickCategoryId`), whose style
+    /// holds its weight
+    cat: i64,
 }
 
 /// How a room or space is bounded (see `Annots::enclosure`): its area (square feet), not
@@ -154,18 +177,19 @@ fn unit_code(u: &str) -> i64 {
     }
 }
 
-/// The digits of `s` (a formatted number) grouped by three with `sep`, its decimal point
-/// written `point`.
-fn grouped(s: &str, sep: Option<char>, point: char) -> String {
+/// What separates a project's groups of digits, and how many of them each has past the first
+/// three (`m_digitGroupingAmount`: three, or two as in 11 12 848).
+type Grouper = (char, usize);
+
+/// The digits of `s` (a formatted number) grouped as `by`, its decimal point written `point`.
+fn grouped(s: &str, by: Option<Grouper>, point: char) -> String {
     let (sign, body) = s.strip_prefix('-').map_or(("", s), |b| ("-", b));
     let (int, frac) = body.split_once('.').map_or((body, None), |(i, f)| (i, Some(f)));
     let mut out = String::from(sign);
     let n = int.chars().count();
     for (i, c) in int.chars().enumerate() {
-        if i > 0 && (n - i) % 3 == 0 && int.chars().all(|c| c.is_ascii_digit()) {
-            if let Some(g) = sep {
-                out.push(g);
-            }
+        if let Some((g, _)) = by.filter(|(_, many)| i > 0 && n - i >= 3 && (n - i - 3) % many == 0 && int.chars().all(|c| c.is_ascii_digit())) {
+            out.push(g);
         }
         out.push(c);
     }
@@ -357,7 +381,7 @@ struct Dim {
     /// direction and across it), drawn with a leader.
     moved: Vec<[f64; 2]>,
     /// Each segment's text as typed over its value (`m_values[0].m_oTextFields`): prefix,
-    /// replacing text (empty: the value), suffix ("250mm WEIR" for a weir's height, P-603).
+    /// replacing text (empty: the value), suffix ("100mm HIGH" for an opening's height).
     typed: Vec<Option<[String; 3]>>,
 }
 
@@ -446,6 +470,9 @@ pub struct Annots {
     /// category -> colour of its projection style, and that style
     cat_colors: HashMap<i64, [u8; 3]>,
     cat_styles: HashMap<i64, i64>,
+    /// The material each object style gives, and the materials' colour and transparency (0 to 1).
+    style_mats: HashMap<i64, i64>,
+    materials: HashMap<i64, ([u8; 3], f64)>,
     /// projection line style (scoped) -> its category (scoped)
     gstyle_cats: HashMap<i64, i64>,
     /// family document -> its reference lines (id, points)
@@ -481,6 +508,11 @@ pub struct Annots {
     dim_styles: HashMap<i64, (i64, Option<f64>, i64, bool, Option<Fmt>)>,
     /// dimension type -> the gap between its line and its text (paper feet)
     dim_text_gaps: HashMap<i64, f64>,
+    /// dimension type -> its ticks' category
+    dim_ticks: HashMap<i64, i64>,
+    /// dimension type -> its witness lines' gap to the element, how far they and the dimension
+    /// line go past each other (parameters -1006405, -1006404 and -1006431, paper feet)
+    dim_ext: HashMap<i64, [f64; 3]>,
     /// spot elevation and coordinate types
     spot_styles: HashMap<i64, SpotStyle>,
     /// the project's formats: lengths, duct sizes, areas (and whether areas show their unit)
@@ -503,7 +535,7 @@ pub struct Annots {
     circuit_areas: HashMap<(i64, i64), f64>,
     /// the project's digit grouping symbol (`m_digitGroupingSymbol`) and decimal point
     /// (`m_decimalSymbol`)
-    grouper: Option<char>,
+    grouper: Option<Grouper>,
     comma: bool,
     /// font element -> its size (feet): the text size of the types using it
     font_sizes: HashMap<i64, f64>,
@@ -667,6 +699,14 @@ impl Annots {
                         }
                     }
                     self.styles.insert(scoped(fam, tr.id), st);
+                    if let Some(m) = g.int("m_materialElemId").filter(|m| *m != -1) {
+                        self.style_mats.insert(scoped(fam, tr.id), scoped(fam, m));
+                    }
+                }
+            }
+            "MaterialElem" => {
+                if let Some(m) = obj("m_pMaterial") {
+                    self.materials.insert(tr.id, (color(m.int("m_color").unwrap_or(0)), num(m, "m_transparency").unwrap_or(0.0)));
                 }
             }
             "PenWidthTableElem" => {
@@ -722,6 +762,9 @@ impl Annots {
                 let internal = tr.objs.iter().any(|o| matches!(o.get("m_name"), Some(G::S(n)) if n.starts_with("SecretInternal")));
                 let fmt = obj("m_oLinFormatOptions").and_then(Fmt::of);
                 self.dim_styles.insert(tr.id, (r.int("m_arrowHeadStyleId").unwrap_or(-1), size, font, internal, fmt));
+                self.dim_ticks.insert(tr.id, r.int("m_tickCategoryId").unwrap_or(-1));
+                let ext = |id: i64, or: f64| param_f(tr, id).filter(|v| *v >= 0.0 && *v < 0.1).unwrap_or(or);
+                self.dim_ext.insert(tr.id, [ext(-1006405, EXT_GAP), ext(-1006404, EXT_OVER), ext(-1006431, EXT_OVER)]);
                 // the gap between its line and its text (parameter -1006401, paper feet)
                 if let Some(g) = param_f(tr, -1006401).filter(|v| *v >= 0.0 && *v < 0.1) {
                     self.dim_text_gaps.insert(tr.id, g);
@@ -761,7 +804,7 @@ impl Annots {
                 let (Some(angle), Some(size)) = (param_f(tr, -1006426), param_f(tr, -1006414)) else { return };
                 if size > 1e-6 && size < 0.1 {
                     let arrow = r.int("m_tickType").unwrap_or(0) == 8;
-                    self.marks.insert(tr.id, Mark { arrow, filled: r.int("m_arrowFilled").unwrap_or(0) != 0, closed: r.int("m_arrowClosed").unwrap_or(0) != 0, angle, size });
+                    self.marks.insert(tr.id, Mark { arrow, filled: r.int("m_arrowFilled").unwrap_or(0) != 0, closed: r.int("m_arrowClosed").unwrap_or(0) != 0, angle, size, cat: -1 });
                 }
             }
             "LinearDimString" if owner > 0 => {
@@ -901,7 +944,8 @@ impl Annots {
                 if let Some(f) = spec("autodesk.spec.aec.hvac:ductSize-1.0.0").or_else(|| kinds.get(16).copied()).and_then(Fmt::of) {
                     self.duct_fmt = Some(f);
                 }
-                self.unit_fmts = kinds.iter().map(|o| Fmt::of(o).map(|f| (f, o.int("m_unitSymbol").is_some_and(|s| s != 0)))).collect();
+                // (an amount of money: in euros only, their sign after it)
+                self.unit_fmts = kinds.iter().map(|o| Fmt::of(o).map(|f| (f, o.int("m_unitSymbol").unwrap_or(0))).filter(|(f, s)| f.unit != 170 || *s == 17001).map(|(f, s)| (f, s != 0))).collect();
                 // areas (2nd kind): square metres (12) or feet (11), their unit symbol shown or not
                 if let Some(o) = spec("autodesk.spec.aec:area-1.0.0").or_else(|| kinds.get(1).copied()) {
                     let type_id = |k: &str| match o.obj(k).and_then(|u| u.get("m_typeId")) {
@@ -919,13 +963,15 @@ impl Annots {
                 // digit grouping: dot, comma, space, apostrophe (Revit's order); decimal point:
                 // dot or comma
                 let field = |k: &str| find_int(r, k).or_else(|| tr.objs.iter().find_map(|o| find_int(o, k)));
+                let many = if field("m_digitGroupingAmount") == Some(0) { 2 } else { 3 };
                 self.grouper = match field("m_digitGroupingSymbol") {
                     Some(0) => Some('.'),
                     Some(1) => Some(','),
                     Some(2) => Some(' '),
                     Some(3) => Some('\''),
                     _ => None,
-                };
+                }
+                .map(|g| (g, many));
                 self.comma = field("m_decimalSymbol") == Some(1);
             }
             _ => {}
@@ -938,7 +984,8 @@ impl Annots {
 
     /// The tick mark of dimension type `style`, if known.
     fn mark_of(&self, style: i64) -> Option<Mark> {
-        self.dim_styles.get(&style).and_then(|d| self.marks.get(&d.0)).copied()
+        let m = self.dim_styles.get(&style).and_then(|d| self.marks.get(&d.0))?;
+        Some(Mark { cat: self.dim_ticks.get(&style).copied().unwrap_or(-1), ..*m })
     }
 
     /// Whether dimension type `style` is one Revit keeps for constraints (its dimensions are
@@ -979,7 +1026,8 @@ impl Annots {
                 let half = mark.map_or(TICK, |m| m.size * 0.5) / k;
                 let nv = [-d[1], d[0]];
                 let a = [(d[0] + nv[0]) * half, (d[1] + nv[1]) * half];
-                out.strokes.push((vec![[p[0] - a[0], p[1] - a[1]], [p[0] + a[0], p[1] + a[1]]], self.pen(3), [0; 3]));
+                let pen = mark.and_then(|m| self.styles.get(self.cat_styles.get(&m.cat)?)).map_or(3, |s| s.pen);
+                out.strokes.push((vec![[p[0] - a[0], p[1] - a[1]], [p[0] + a[0], p[1] + a[1]]], self.pen(pen), [0; 3]));
             }
         }
     }
@@ -994,7 +1042,7 @@ impl Annots {
         }
         let w = self.pen(st.pen);
         Some(match self.line_patterns.get(&st.pattern).filter(|p| p.iter().any(|s| !s.1) && p.iter().all(|s| s.0 > 0.0)) {
-            Some(pat) => dashes(pts, pat, 0.0).into_iter().map(|piece| (piece, w, st.color)).collect(),
+            Some(pat) => patterned(pts, pat).into_iter().map(|piece| (piece, w, st.color)).collect(),
             None => vec![(pts.to_vec(), w, st.color)],
         })
     }
@@ -1072,31 +1120,54 @@ impl Annots {
         self.cat_names.get(&sub).and_then(|k| self.subcats.get(k)).and_then(|c| self.category_style(*c)).or_else(|| self.category_style(sub)).or_else(|| self.category_style(unscoped(sub)))
     }
 
+    /// The colour and opacity (%) of a material.
+    pub(crate) fn material(&self, id: i64) -> Option<crate::rvt_shape::Paint> {
+        self.materials.get(&id).map(|m| (m.0, crate::rvt_shape::opacity(m.1)))
+    }
+
+    /// The colour and opacity (%) of the material the object styles give a category
+    /// or a family document's subcategory (as `subcategory_style` finds it).
+    pub(crate) fn category_material(&self, category: i64) -> Option<crate::rvt_shape::Paint> {
+        let of = |c: i64| self.material(*self.style_mats.get(self.cat_styles.get(&c)?)?);
+        self.cat_names.get(&category).and_then(|k| self.subcats.get(k)).and_then(|c| of(*c)).or_else(|| of(category)).or_else(|| of(unscoped(category)))
+    }
+
     /// Colour of a category (black when unknown).
     pub(crate) fn style_color(&self, category: i64) -> [u8; 3] {
         self.cat_colors.get(&category).copied().unwrap_or([0; 3])
     }
 
+    /// Fill pattern `id`: an element's, or Revit's own solid fill.
+    pub(crate) fn fill_pattern(&self, id: i64) -> Option<&Pattern> {
+        static SOLID: Pattern = Pattern { grids: vec![], scale: 1.0, model: false };
+        self.fill_patterns.get(&id).or_else(|| (id == SOLID_FILL).then_some(&SOLID))
+    }
+
     /// Line families of fill pattern `id` as drawn on paper at view scale `k`: (angle,
     /// spacing in feet); empty for a solid fill, None when the pattern is unknown.
     pub(crate) fn pattern_lines(&self, id: i64, k: f64) -> Option<Vec<(f64, f64)>> {
-        let p = self.fill_patterns.get(&id)?;
+        let p = self.fill_pattern(id)?;
         let unit = if p.model { p.scale * k } else { p.scale };
         Some(p.grids.iter().map(|g| (g.angle, g.offset.abs() * unit)).filter(|g| g.1 > 1e-6).collect())
     }
 
     /// Width on paper (feet) of model pen `n` in a view at scale `scale` (paper / model): the
-    /// table's column for that scale, else the next coarser one.
+    /// table's column for that scale, else the next finer one (a view at 1:150 weighs as at 1:100).
     pub(crate) fn model_pen(&self, n: i64, scale: f64) -> f64 {
         let inv = if scale > 1e-9 { (1.0 / scale).round() as i64 } else { 100 };
         let n = n.clamp(1, 16) as usize;
         self.model_pens
             .iter()
-            .find(|e| e.0 >= inv)
-            .or(self.model_pens.last())
+            .rfind(|e| e.0 <= inv)
+            .or(self.model_pens.first())
             .and_then(|e| e.1.get(n - 1).copied())
             .filter(|w| *w > 0.0)
             .unwrap_or_else(|| self.pen(n as i64))
+    }
+
+    /// The model width, at view scale `scale`, of the pen whose annotation width is `w` (feet).
+    pub(crate) fn model_width(&self, w: f64, scale: f64) -> f64 {
+        (1..=16).find(|n| (self.pen(*n) - w).abs() < 1e-6).map_or(w, |n| self.model_pen(n, scale))
     }
 
     /// Segments of line pattern `id` (lengths on paper, drawn or not), when it is a dashed one.
@@ -1148,11 +1219,6 @@ impl Annots {
         self.number_of_kind(*self.param_units.get(&param)?, v, own)
     }
 
-    /// The unit kind of parameter `param` (`m_unitType`: 0 length, 15 air flow…).
-    pub(crate) fn param_kind(&self, param: i64) -> Option<i64> {
-        self.param_units.get(&param).copied()
-    }
-
     /// An air flow (cubic feet a second) in format `own`, else the project's.
     pub(crate) fn air_flow(&self, v: f64, own: Option<(Fmt, bool)>) -> Option<String> {
         self.number_of_kind(AIR_FLOW, v, own)
@@ -1160,19 +1226,43 @@ impl Annots {
 
     /// Value `v` of a parameter of unit kind `kind`: see [`Self::number`].
     fn number_of_kind(&self, kind: i64, v: f64, own: Option<(Fmt, bool)>) -> Option<String> {
-        if kind != AIR_FLOW {
-            return None;
-        }
+        self.quantity(kind, v, own).filter(|_| kind == AIR_FLOW)
+    }
+
+    /// Value `v` (Revit's internal unit) of unit kind `kind` in format `own`, else the project's.
+    pub(crate) fn quantity(&self, kind: i64, v: f64, own: Option<(Fmt, bool)>) -> Option<String> {
         let (f, symbol) = match own {
             Some((f, s)) if !f.default => (f, s),
             _ => (*self.unit_fmts.get(kind as usize)?)?,
         };
+        // (Revit's display units, `DisplayUnitType`)
+        const FOOT: f64 = 0.3048;
         let (x, unit) = match f.unit {
-            66 => (v * 0.028316846592 * 3600.0, " m³/h"),
+            0 => (v * FOOT, " m"),
+            1 => (v * FOOT * 100.0, " cm"),
+            2 => (v * FOOT * 1000.0, " mm"),
+            12 => (v * FOOT.powi(2), " m²"),
+            14 => (v * FOOT.powi(3), " m³"),
+            17 | 18 => (v, ""),
+            19 => (v * 100.0, "%"),
+            26 => (v * FOOT.powi(3) * 1000.0, " L"),
+            28 => (v / FOOT.powi(3), " kg/m³"),
+            40 => (v * FOOT.powi(2), " W"),
+            48 => (v / FOOT, " Pa"),
+            57 => (v - 273.15, " °C"),
+            61 => (v * FOOT, " m/s"),
+            64 => (v * FOOT.powi(3) * 1000.0, " L/s"),
+            66 => (v * FOOT.powi(3) * 3600.0, " m³/h"),
+            170 => (v, "€"),
+            188 => (v, " kg"),
             _ => return None,
         };
         let dec = (-f.acc.log10()).ceil().max(0.0) as usize;
-        let s = grouped(&format!("{:.*}", dec, (x / f.acc).round() * f.acc), f.group.then_some(self.grouper).flatten(), if self.comma { ',' } else { '.' });
+        // (a half rounded up, within 1e-9 of it)
+        let n = x / f.acc;
+        let s = grouped(&format!("{:.*}", dec, (n + 5e-10 * n.signum()).round() * f.acc), f.group.then_some(self.grouper).flatten(), if self.comma { ',' } else { '.' });
+        // (a "general" number: no zeros at its end)
+        let s = if f.unit == 17 && s.contains(['.', ',']) { s.trim_end_matches('0').trim_end_matches(['.', ',']).to_string() } else { s };
         Some(if symbol { s + unit } else { s })
     }
 
@@ -1219,6 +1309,11 @@ impl Annots {
         self.draw_over(owner, proj, k, &HashMap::default(), hide, over, out);
     }
 
+    /// Whether annotation `id` is a filled region.
+    pub(crate) fn is_region(&self, id: i64) -> bool {
+        self.regions.iter().any(|r| r.4 == id)
+    }
+
     /// The elements linear dimension `id` measures (none known: empty).
     pub(crate) fn dim_elems(&self, id: i64) -> &[i64] {
         self.dims.iter().find(|d| d.id == id).map_or(&[], |d| &d.elems)
@@ -1246,7 +1341,8 @@ impl Annots {
         let hidden: crate::det::HashSet<i64> = self.regions.iter().filter(|r| r.0 == owner && (!shows(&r.3) || hide(r.4))).map(|r| r.1).collect();
         // detail lines
         // (in a view, a line without a style is a sketch line of another element, such as a
-        // plan region's boundary: not drawn)
+        // plan region's boundary: not drawn; a filled region's is, thin and black)
+        let regions: crate::det::HashSet<i64> = self.regions.iter().filter(|r| r.0 == owner).map(|r| r.1).collect();
         if std::env::var("ANNOT_DEBUG").is_ok_and(|v| v == (-owner).to_string()) {
             for c in self.curves.iter().filter(|c| c.owner == owner) {
                 eprintln!("  curve {} style {} sketch {} shows {} sketch hidden {} vis {:?} fev {:#x} pts {:?}", c.id, c.style, c.sketch, c.vis.shows(vals), hidden.contains(&c.sketch), c.vis, c.fev, c.pts.iter().map(|p| [(p[0] * 1000.0).round() / 1000.0, (p[1] * 1000.0).round() / 1000.0]).collect::<Vec<_>>().first());
@@ -1257,7 +1353,10 @@ impl Annots {
         }
         // (the strokes of the masking regions' boundaries)
         let mut bounds: HashMap<i64, Vec<std::ops::Range<usize>>> = HashMap::default();
-        for c in self.curves.iter().filter(|c| c.owner == owner && shows(&c.vis) && !hidden.contains(&c.sketch) && !hide(c.id) && !(owner > 0 && c.style == -1)) {
+        // (those first: any other line of the view covers them)
+        let bare = |c: &Curve| owner > 0 && c.style == -1;
+        let (under, over_it): (Vec<&Curve>, Vec<&Curve>) = self.curves.iter().filter(|c| c.owner == owner && shows(&c.vis) && !hidden.contains(&c.sketch) && !hide(c.id) && (!bare(c) || regions.contains(&c.sketch))).partition(|c| bare(c));
+        for c in under.into_iter().chain(over_it) {
             // (a family's line: its subcategory's style, the project's when the project has a
             // subcategory of that name, as its object styles win)
             let st = (doc > 0)
@@ -1268,7 +1367,7 @@ impl Annots {
                 .unwrap_or(Style { pen: 1, color: [0; 3], pattern: -3000010 });
             // (its own graphics in the view)
             let st = match over(c.id) {
-                Some(o) => Style { pen: o.pen.unwrap_or(st.pen), color: o.color.unwrap_or(st.color), pattern: o.pattern.unwrap_or(st.pattern) },
+                Some(o) => Style { pen: o.pen.unwrap_or(st.pen), color: o.line(st.color), pattern: o.pattern.unwrap_or(st.pattern) },
                 None => st,
             };
             if st.pattern == -1 || self.invisible_style(doc, c.style) {
@@ -1279,11 +1378,13 @@ impl Annots {
             if let (Some(cl), 2) = (c.cloud, pts.len()) {
                 pts = cloud_points(pts[0], pts[1], cl, CLOUD_ARC / k);
             }
-            let w = self.pen(st.pen);
+            // (detail lines weigh as the model's do, at the view's scale; a family's lines are
+            // weighed once placed, see `model_width`)
+            let w = if owner > 0 { self.model_pen(st.pen, k) } else { self.pen(st.pen) };
             match self.line_patterns.get(&scoped(doc, st.pattern)).or_else(|| self.line_patterns.get(&st.pattern)).filter(|p| p.iter().any(|s| !s.1) && p.iter().all(|s| s.0 > 0.0)) {
                 Some(pat) => {
                     let pat: Vec<(f64, bool)> = pat.iter().map(|(l, d)| (l / k, *d)).collect();
-                    for piece in dashes(&pts, &pat, 0.0) {
+                    for piece in patterned(&pts, &pat) {
                         out.strokes.push((piece, w, st.color));
                     }
                 }
@@ -1300,7 +1401,7 @@ impl Annots {
                 continue;
             }
             // a masking region: white over the lines drawn before it, its own boundary drawn
-            // again over it (a keynote tag's box hiding its family's small square, P-213)
+            // again over it (a keynote tag's box hiding its family's small square)
             if self.masking.contains(sk) {
                 out.masks.push((out.strokes.len(), fill(&edges)));
                 for r in bounds.get(sk).into_iter().flatten() {
@@ -1312,25 +1413,25 @@ impl Annots {
                 continue;
             }
             if std::env::var("REGION_DEBUG").is_ok_and(|v| v == owner.to_string()) {
-                eprintln!("REGION {rid} type {at} -> {:?} pattern {:?}", self.region_types.get(&scoped(doc, *at)).or_else(|| self.region_types.get(at)), self.region_types.get(at).and_then(|t| self.fill_patterns.get(&t.0)).map(|p| p.grids.len()));
+                eprintln!("REGION {rid} type {at} -> {:?} pattern {:?}", self.region_types.get(&scoped(doc, *at)).or_else(|| self.region_types.get(at)), self.region_types.get(at).and_then(|t| self.fill_pattern(t.0)).map(|p| p.grids.len()));
             }
             let Some(&(f, style)) = self.region_types.get(&scoped(doc, *at)).or_else(|| self.region_types.get(at)) else { continue };
-            let Some(pat) = self.fill_patterns.get(&scoped(doc, f)).or_else(|| self.fill_patterns.get(&f)) else { continue };
+            let Some(pat) = self.fill_patterns.get(&scoped(doc, f)).or_else(|| self.fill_pattern(f)) else { continue };
             let tint = self.cat_colors.get(&scoped(doc, style)).map_or_else(|| self.style_color(style), |c| *c);
-            let tint = over(*rid).and_then(|o| o.fill).unwrap_or(tint);
+            let tint = over(*rid).map_or(tint, |o| o.filled(tint));
             if pat.grids.is_empty() {
                 out.fills.push((fill(&edges), tint));
                 continue;
             }
             // a drafting pattern in a family: laid out on the paper once placed, as Revit prints
-            // it (a north arrow turned with its sheet's view keeps its hatch upright, AC-111)
+            // it (a north arrow turned with its sheet's view keeps its hatch upright)
             if owner < 0 && !pat.model {
                 out.hatches.push((edges, pat.clone(), self.pen(1), tint));
                 continue;
             }
             let unit = if pat.model { pat.scale } else { pat.scale / k };
             for line in hatch(&edges, pat, unit, proj([0.0; 3]), k) {
-                out.strokes.push((line, self.pen(1), tint));
+                out.strokes.push((line, if owner > 0 { self.model_pen(1, k) } else { self.pen(1) }, tint));
             }
         }
         // linear dimensions
@@ -1353,6 +1454,7 @@ impl Annots {
             }
             let nv = [-d[1], d[0]];
             let w = self.pen(1);
+            let [gap, over, past] = self.dim_ext.get(&dm.style).copied().unwrap_or([EXT_GAP, EXT_OVER, EXT_OVER]).map(|v| v / k);
             let mut ts: Vec<f64> = Vec::new();
             for r in &dm.refs {
                 let p = proj(*r);
@@ -1360,9 +1462,9 @@ impl Annots {
                 let f = [o[0] + d[0] * t, o[1] + d[1] * t];
                 let e = [f[0] - p[0], f[1] - p[1]];
                 let el = sdot(e, e).sqrt();
-                if el > EXT_GAP / k {
+                if el > gap {
                     let u = [e[0] / el, e[1] / el];
-                    out.strokes.push((vec![[p[0] + u[0] * EXT_GAP / k, p[1] + u[1] * EXT_GAP / k], [f[0] + u[0] * EXT_OVER / k, f[1] + u[1] * EXT_OVER / k]], w, [0; 3]));
+                    out.strokes.push((vec![[p[0] + u[0] * gap, p[1] + u[1] * gap], [f[0] + u[0] * over, f[1] + u[1] * over]], w, [0; 3]));
                 }
                 ts.push(t);
             }
@@ -1382,8 +1484,7 @@ impl Annots {
                     self.end_mark(mark, f, d, d, k, out);
                 }
             }
-            let ov = EXT_OVER / k;
-            out.strokes.push((vec![[o[0] + d[0] * (t0 - ov), o[1] + d[1] * (t0 - ov)], [o[0] + d[0] * (t1 + ov), o[1] + d[1] * (t1 + ov)]], w, [0; 3]));
+            out.strokes.push((vec![[o[0] + d[0] * (t0 - past), o[1] + d[1] * (t0 - past)], [o[0] + d[0] * (t1 + past), o[1] + d[1] * (t1 + past)]], w, [0; 3]));
             for (i, p) in ts.windows(2).enumerate() {
                 let v = (p[1] - p[0]).abs();
                 if v < 1e-6 {
@@ -1407,7 +1508,7 @@ impl Annots {
                 // moved off its place (too long for its segment): there, a leader from the
                 // segment's middle on the line to a shoulder as long as the text is high, along
                 // the line, ending at its end nearest the middle, halfway up its letters
-                // ("910" on AC-293)
+                // (a number moved off a short segment)
                 if let Some(mv) = dm.moved.get(i).filter(|m| m[0].abs() + m[1].abs() > 1e-9) {
                     let sn = [-stored[1], stored[0]];
                     let off = [(mv[0] * stored[0] + mv[1] * sn[0]) * per_foot, (mv[0] * stored[1] + mv[1] * sn[1]) * per_foot];
@@ -1445,7 +1546,7 @@ impl Annots {
                 let end = tt.max(l);
                 out.strokes.push((vec![c, [c[0] + d[0] * end, c[1] + d[1] * end]], w, [0; 3]));
                 // arrow on the arc, pointing outwards (the type's mark, an open arrow by default)
-                let mark = self.mark_of(dm.style).or(Some(Mark { arrow: true, filled: false, closed: false, angle: 0.7, size: TICK * 2.0 }));
+                let mark = self.mark_of(dm.style).or(Some(Mark { arrow: true, filled: false, closed: false, angle: 0.7, size: TICK * 2.0, cat: -1 }));
                 self.end_mark(mark, p, d, [-d[0], -d[1]], k, out);
                 let dr = read(d);
                 let nv = [-dr[1], dr[0]];
@@ -1557,6 +1658,31 @@ impl Annots {
     }
 }
 
+/// Pieces of a line drawn in line pattern `pat`, as Revit lays it: the pattern's longest dash at
+/// both ends, as many whole periods as the line holds, the two end dashes sharing what is left
+/// (each from half that dash to that plus half a period); a line shorter than a period is solid.
+pub(crate) fn patterned(pts: &[P2], pat: &[(f64, bool)]) -> Vec<Vec<P2>> {
+    let period: f64 = pat.iter().map(|p| p.0).sum();
+    let total: f64 = pts.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum();
+    let n = (total / period + 1e-6).floor();
+    // the first of the longest dashes
+    let Some(first) = (0..pat.len()).rev().filter(|&i| pat[i].1).max_by(|&a, &b| pat[a].0.total_cmp(&pat[b].0)) else { return vec![pts.to_vec()] };
+    if !(1.0..=5000.0).contains(&n) {
+        return vec![pts.to_vec()];
+    }
+    let mut pat = pat.to_vec();
+    pat.rotate_left(first);
+    let end = (pat[0].0 + total - n * period) * 0.5;
+    let mut segs = vec![(end, true)];
+    for _ in 0..n as usize {
+        segs.extend_from_slice(&pat[1..]);
+        segs.push(pat[0]);
+    }
+    // (past the line's end: cut there)
+    segs.last_mut().unwrap().0 = end * 2.0;
+    dashes(pts, &segs, 0.0)
+}
+
 /// Pieces of a polyline drawn with a dash pattern (lengths along the line, drawn or not),
 /// starting `phase` into the pattern.
 pub(crate) fn dashes(pts: &[P2], pat: &[(f64, bool)], phase: f64) -> Vec<Vec<P2>> {
@@ -1603,6 +1729,11 @@ pub(crate) fn dashes(pts: &[P2], pat: &[(f64, bool)], phase: f64) -> Vec<Vec<P2>
 }
 
 impl Pattern {
+    /// Whether its sizes are the model's, not the paper's.
+    pub(crate) fn is_model(&self) -> bool {
+        self.model
+    }
+
     /// Its sizes' scale (paper feet a unit for a drafting pattern).
     pub(crate) fn scale(&self) -> f64 {
         self.scale
@@ -1612,6 +1743,54 @@ impl Pattern {
 /// The hatch lines of pattern `pat` over the area enclosed by `edges` (its sizes times
 /// `unit`, its origin at `o0`, `k` paper per unit of the edges), as many as `MAX_HATCH`.
 pub(crate) fn hatch(edges: &[[P2; 2]], pat: &Pattern, unit: f64, o0: P2, k: f64) -> Vec<Vec<P2>> {
+    hatch_up_to(edges, pat, unit, o0, k, MAX_HATCH)
+}
+
+/// A drafting surface pattern round a cylinder (feet): the faces' `ends` of the axis, `seam`
+/// from the axis to where the two halves meet; the view's origin `o`, its right `x` and up `y`,
+/// `k` paper per model. Each half is laid out flat from the cylinder's point nearest to the
+/// view's origin, going the short way to the half's middle. The pattern's own x runs there as
+/// the view's right falls on the surface, its part round the cylinder times the square of the
+/// radius in feet (as Revit does: measured on 11 ducts of 4 plans, square and oblique ones).
+pub(crate) fn hatch_round(ends: [V3; 2], seam: V3, pat: &Pattern, (o, x, y): (V3, V3, V3), k: f64) -> Vec<[V3; 2]> {
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
+    let dot = |a: V3, b: V3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let sub = |a: V3, b: V3| -> V3 { std::array::from_fn(|i| a[i] - b[i]) };
+    let unit = |v: V3| Some(dot(v, v).sqrt()).filter(|l| *l > 1e-9).map(|l| v.map(|c| c / l));
+    let (Some(ax), Some(sn)) = (unit(sub(ends[1], ends[0])), unit(seam)) else { return Vec::new() };
+    let r = dot(seam, seam).sqrt();
+    // the axis' point abreast of the view's origin, the direction to that one, the one round
+    let foot: V3 = { let t = dot(sub(o, ends[0]), ax); std::array::from_fn(|i| ends[0][i] + ax[i] * t) };
+    let e1 = unit(sub(o, foot)).unwrap_or(sn);
+    let e2 = [ax[1] * e1[2] - ax[2] * e1[1], ax[2] * e1[0] - ax[0] * e1[2], ax[0] * e1[1] - ax[1] * e1[0]];
+    // the pattern's axes on the flat (along the axis, round it)
+    let d = [dot(x, ax), dot(x, e2) * r * r];
+    let l = d[0].hypot(d[1]);
+    let px = if l > 1e-9 { [d[0] / l, d[1] / l] } else { [0.0, 1.0] };
+    let py = if -px[1] * dot(y, ax) + px[0] * dot(y, e2) < 0.0 { [px[1], -px[0]] } else { [-px[1], px[0]] };
+    let (l0, l1) = (dot(sub(ends[0], foot), ax), dot(sub(ends[1], foot), ax));
+    let first = dot(sn, e2).atan2(dot(sn, e1)) + FRAC_PI_2;
+    let mut out = Vec::new();
+    for mid in [first, first + PI] {
+        let mid = mid - (mid / TAU).round() * TAU;
+        let c = [(l0, mid - FRAC_PI_2), (l1, mid - FRAC_PI_2), (l1, mid + FRAC_PI_2), (l0, mid + FRAC_PI_2)].map(|(a, t)| [a * px[0] + t * r * px[1], a * py[0] + t * r * py[1]]);
+        let edges: Vec<[P2; 2]> = (0..4).map(|i| [c[i], c[(i + 1) % 4]]).collect();
+        for w in hatch_up_to(&edges, pat, pat.scale / k, [0.0; 2], k, 40 * MAX_HATCH).iter().flat_map(|l| l.windows(2)) {
+            let flat = [w[0], w[1]].map(|p| [p[0] * px[0] + p[1] * py[0], p[0] * px[1] + p[1] * py[1]]);
+            // (straight on the flat: pieces turning at most 6 degrees)
+            let n = ((flat[1][1] - flat[0][1]).abs() / r / 0.105).ceil().max(1.0);
+            let at = |f: f64| -> V3 {
+                let [a, u] = [0, 1].map(|i| flat[0][i] + (flat[1][i] - flat[0][i]) * f);
+                let (s, c) = (u / r).sin_cos();
+                std::array::from_fn(|i| foot[i] + ax[i] * a + (e1[i] * c + e2[i] * s) * r)
+            };
+            out.extend((0..n as usize).map(|i| [at(i as f64 / n), at((i + 1) as f64 / n)]));
+        }
+    }
+    out
+}
+
+fn hatch_up_to(edges: &[[P2; 2]], pat: &Pattern, unit: f64, o0: P2, k: f64, most: usize) -> Vec<Vec<P2>> {
     let mut out = Vec::new();
     let mut n = 0;
     for g in &pat.grids {
@@ -1619,6 +1798,8 @@ pub(crate) fn hatch(edges: &[[P2; 2]], pat: &Pattern, unit: f64, o0: P2, k: f64)
         if off * k < 0.3 / 304.8 {
             continue; // denser than 0.3 mm on paper
         }
+        // (its lines counted the other way when they go down: their shift turns with them)
+        let shift = g.shift * g.offset.signum() * unit;
         let (d, nv) = ([g.angle.cos(), g.angle.sin()], [-g.angle.sin(), g.angle.cos()]);
         let org = [o0[0] + g.origin[0] * unit, o0[1] + g.origin[1] * unit];
         let cs: Vec<f64> = edges.iter().flat_map(|e| e.iter().map(|p| sdot([p[0] - org[0], p[1] - org[1]], nv))).collect();
@@ -1626,10 +1807,10 @@ pub(crate) fn hatch(edges: &[[P2; 2]], pat: &Pattern, unit: f64, o0: P2, k: f64)
         let segs: Vec<(f64, bool)> = g.segs.iter().enumerate().map(|(i, l)| (l.abs() * unit, i % 2 == 0)).map(|(l, dr)| (if dr && l < 1e-9 { 0.5 / 304.8 / k } else { l }, dr)).collect();
         for i in (cmin / off).floor() as i64..=(cmax / off).ceil() as i64 {
             n += 1;
-            if n > MAX_HATCH {
+            if n > most {
                 return out;
             }
-            let b = [org[0] + nv[0] * off * i as f64 + d[0] * g.shift * unit * i as f64, org[1] + nv[1] * off * i as f64 + d[1] * g.shift * unit * i as f64];
+            let b = [org[0] + nv[0] * off * i as f64 + d[0] * shift * i as f64, org[1] + nv[1] * off * i as f64 + d[1] * shift * i as f64];
             // crossings of the line b + s·d with the boundary
             let mut ss: Vec<f64> = Vec::new();
             for e in edges {
@@ -1682,6 +1863,62 @@ pub(crate) fn fill(edges: &[[P2; 2]]) -> Vec<[P2; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pattern round a cylinder starts at its point nearest to the view's origin; across an
+    /// oblique axis its direction falls on the surface with the square of the radius.
+    #[test]
+    fn pattern_round_a_cylinder() {
+        let pat = Pattern { grids: vec![Grid { angle: 0.0, origin: [0.0; 2], shift: 0.0, offset: 1.0, segs: vec![] }], scale: 1.0, model: false };
+        let view = ([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        // along x, the origin straight above: lines along it every radian from its top
+        let l = hatch_round([[0.0, 0.0, -5.0], [3.0, 0.0, -5.0]], [0.0, 1.0, 0.0], &pat, view, 1.0);
+        assert!(l.iter().all(|[p, q]| (p[1] - q[1]).abs() < 1e-9 && (p[2] - q[2]).abs() < 1e-9));
+        assert!([-1.0f64, 0.0, 1.0].iter().all(|t| l.iter().any(|[p, _]| (p[1] - t.sin()).abs() < 1e-9 && (p[2] + 5.0 - t.cos()).abs() < 1e-9)));
+        // at 45 degrees, radius 1/2: from its top a line leaves the axis by atan(1/4)
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let l = hatch_round([[-9.0 * h, -9.0 * h, -5.0], [9.0 * h, 9.0 * h, -5.0]], [h * 0.5, -h * 0.5, 0.0], &pat, view, 1.0);
+        let top = l.iter().filter(|[p, q]| (p[2] + 4.5).abs() < 4e-3 && (q[2] + 4.5).abs() < 4e-3 && p[0].abs() < 0.7).map(|[p, q]| {
+            let d = [q[0] - p[0], q[1] - p[1]];
+            ((d[1] - d[0]) / (d[0] + d[1])).abs()
+        }).fold(0.0, f64::max);
+        assert!((top - 0.25).abs() < 0.01, "{top}");
+    }
+    /// A pen's width at a view's scale: its column of the table, between two scales the finer
+    /// one, before the first the first; a family's annotation width turned into it.
+    #[test]
+    fn model_pens_by_scale() {
+        let a = Annots { pens: vec![0.13, 0.35], model_pens: vec![(10, vec![0.18, 0.25]), (100, vec![0.1, 0.18]), (200, vec![0.05, 0.1])], ..Default::default() };
+        assert_eq!([1.0, 0.1, 0.02, 0.01, 1.0 / 150.0, 0.005, 0.001].map(|s| a.model_pen(2, s)), [0.25, 0.25, 0.25, 0.18, 0.18, 0.1, 0.1]);
+        assert_eq!(a.model_width(0.35, 0.01), 0.18);
+        assert_eq!(a.model_width(0.5, 0.01), 0.5);
+    }
+
+    /// Halftone tones each line's own colour down, or the colour set for it.
+    #[test]
+    fn halftone_own_colour() {
+        let o = LineOver { halftone: true, ..Default::default() };
+        assert_eq!((o.line([255, 0, 0]), o.filled([0; 3])), ([255, 119, 119], [119; 3]));
+        assert_eq!(LineOver { color: Some([0, 0, 255]), ..o }.line([255, 0, 0]), [119, 119, 255]);
+    }
+
+    /// A grid whose lines go down (negative offset) shifts each by the same as it goes down.
+    #[test]
+    fn hatch_negative_offset() {
+        let sq = [[0.0, -1.5], [10.0, -1.5], [10.0, 0.5], [0.0, 0.5]];
+        let edges: Vec<[P2; 2]> = (0..4).map(|i| [sq[i], sq[(i + 1) % 4]]).collect();
+        let pat = Pattern { grids: vec![Grid { angle: 0.0, origin: [0.0; 2], shift: 3.0, offset: -1.0, segs: vec![1.0, 9.0] }], scale: 1.0, model: true };
+        let lines = hatch(&edges, &pat, 1.0, [0.0; 2], 1.0);
+        assert!(lines.iter().any(|l| (l[0][1] + 1.0).abs() < 1e-9 && (l[0][0] - 3.0).abs() < 1e-9));
+    }
+
+    /// Revit's own solid fill has no element, but is a pattern, and solid.
+    #[test]
+    fn built_in_solid_fill() {
+        let a = Annots::default();
+        assert_eq!(a.pattern_lines(SOLID_FILL, 0.01), Some(vec![]));
+        assert_eq!(a.pattern_lines(-1, 0.01), None);
+    }
+
     #[test]
     fn fill_square_with_hole() {
         let sq = |a: f64, b: f64| vec![[[a, a], [b, a]], [[b, a], [b, b]], [[b, b], [a, b]], [[a, b], [a, a]]];
@@ -1697,11 +1934,25 @@ mod tests {
         assert!((p[3][1][0] - 10.0).abs() < 1e-9);
     }
     #[test]
+    fn line_patterns_fitted_to_the_line() {
+        let ends = |l: f64, pat: &[(f64, bool)]| patterned(&[[0.0, 0.0], [l, 0.0]], pat).iter().map(|p| (p[0][0], p[p.len() - 1][0])).collect::<Vec<_>>();
+        let near = |a: &[(f64, f64)], b: &[(f64, f64)]| assert!(a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9), "{a:?} {b:?}");
+        let pat = [(4.0, true), (2.0, false)];
+        // shorter than a period: solid; whole periods: half a dash at each end
+        near(&ends(5.0, &pat), &[(0.0, 5.0)]);
+        near(&ends(12.0, &pat), &[(0.0, 2.0), (4.0, 8.0), (10.0, 12.0)]);
+        // what is left goes to the end dashes, longer than the pattern's when it is large
+        near(&ends(14.0, &pat), &[(0.0, 3.0), (5.0, 9.0), (11.0, 14.0)]);
+        near(&ends(17.0, &pat), &[(0.0, 4.5), (6.5, 10.5), (12.5, 17.0)]);
+        // the longest dash stands at the ends, whichever the pattern starts with
+        near(&ends(10.0, &[(1.0, true), (1.0, false), (4.0, true), (1.0, false)]), &[(0.0, 3.5), (4.5, 5.5), (6.5, 10.0)]);
+    }
+    #[test]
     fn end_marks() {
         let a = Annots::default();
         let mut out = Drawn::default();
         // filled arrow, tip at the origin, body towards +x, 30° wide, 3 mm long at 1:1
-        let m = Mark { arrow: true, filled: true, closed: false, angle: 30f64.to_radians(), size: 0.01 };
+        let m = Mark { arrow: true, filled: true, closed: false, angle: 30f64.to_radians(), size: 0.01, cat: -1 };
         a.end_mark(Some(m), [0.0, 0.0], [1.0, 0.0], [1.0, 0.0], 1.0, &mut out);
         let t = out.fills[0].0[0];
         assert_eq!(t[0], [0.0, 0.0]);
@@ -1711,6 +1962,13 @@ mod tests {
         a.end_mark(None, [0.0, 0.0], [1.0, 0.0], [1.0, 0.0], 1.0, &mut out);
         let s = &out.strokes[0].0;
         assert!((s[0][0] + s[1][0]).abs() < 1e-12 && s[1][0] > 0.0 && s[1][1] > 0.0);
+        // in the weight of its type's own category; pen 3 when it has none
+        assert_eq!(out.strokes[0].1, a.pen(3));
+        let mut a = a;
+        a.cat_styles.insert(7, 70);
+        a.styles.insert(70, Style { pen: 2, color: [0; 3], pattern: -3000010 });
+        a.end_mark(Some(Mark { arrow: false, cat: 7, ..m }), [0.0, 0.0], [1.0, 0.0], [1.0, 0.0], 1.0, &mut out);
+        assert_eq!(out.strokes[1].1, a.pen(2));
     }
 
     #[test]
@@ -1722,15 +1980,16 @@ mod tests {
     #[test]
     fn number_formats() {
         // digits grouped by three, the decimal point as the project writes it
-        assert_eq!(grouped("1300", Some(' '), '.'), "1 300");
-        assert_eq!(grouped("-2510", Some(' '), '.'), "-2 510");
-        assert_eq!(grouped("25000.0", Some(' '), ','), "25 000,0");
-        assert_eq!(grouped("700", Some(' '), '.'), "700");
+        assert_eq!(grouped("1300", Some((' ', 3)), '.'), "1 300");
+        assert_eq!(grouped("-2510", Some((' ', 3)), '.'), "-2 510");
+        assert_eq!(grouped("25000.0", Some((' ', 3)), ','), "25 000,0");
+        assert_eq!(grouped("1234567", Some((' ', 2)), '.'), "12 34 567");
+        assert_eq!(grouped("700", Some((' ', 3)), '.'), "700");
         assert_eq!(grouped("1300", None, '.'), "1300");
         // a project grouping its lengths: a type's own format without grouping (a spot in
         // metres to the millimetre), a dimension type using the project's (grouped)
-        let mut a = Annots { grouper: Some(' '), len_fmt: Some(Fmt { unit: 2, acc: 1.0, group: true, default: false }), ..Default::default() };
-        assert_eq!(a.length_as(129316.977 / 0.3048, Some(Fmt { unit: 0, acc: 0.001, group: false, default: false })), "129316.977");
+        let mut a = Annots { grouper: Some((' ', 3)), len_fmt: Some(Fmt { unit: 2, acc: 1.0, group: true, default: false }), ..Default::default() };
+        assert_eq!(a.length_as(123456.789 / 0.3048, Some(Fmt { unit: 0, acc: 0.001, group: false, default: false })), "123456.789");
         assert_eq!(a.length_as(3249.0 / 304.8, Some(Fmt { unit: 2, acc: 1.0, group: false, default: true })), "3 249");
         assert_eq!(a.length(3249.0 / 304.8), "3249");
         // duct sizes as the project groups them

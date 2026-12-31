@@ -34,7 +34,7 @@ struct Instance {
     model: [f32; 16],
     tint: [f32; 4],
     color: [f32; 4],
-    /// x: opacity
+    /// x: opacity, y: textured, z: own edge colour, w: opacity of the edges
     extra: [f32; 4],
 }
 
@@ -101,6 +101,7 @@ pub struct InstanceDesc {
     pub color: [f32; 4],
     /// 1 = opaque; below 1 the instance is drawn in the sorted transparent pass.
     pub opacity: f32,
+    pub edge_opacity: f32,
     /// World-space centre (for back-to-front sorting of transparent instances).
     pub center: [f32; 3],
     /// Own edge colour, packed `r << 16 | g << 8 | b` plus one (0: the viewer's).
@@ -383,7 +384,7 @@ impl GpuScene {
             .map(|i| {
                 // y: the mesh has a texture to sample
                 let textured = if self.mesh_tex.get(i.mesh).copied().flatten().is_some() { 1.0 } else { 0.0 };
-                Instance { model: i.model, tint: i.tint, color: i.color, extra: [i.opacity.clamp(0.0, 1.0), textured, i.edge, 0.0] }
+                Instance { model: i.model, tint: i.tint, color: i.color, extra: [i.opacity.clamp(0.0, 1.0), textured, i.edge, i.edge_opacity] }
             })
             .collect();
         self.inst_buf = (!inst.is_empty()).then(|| {
@@ -448,6 +449,8 @@ pub struct ViewSettings {
     pub view_proj: Mat4,
     pub view: Mat4,
     pub ortho: bool,
+    /// Off: the edges alone, hiding nothing (wireframe).
+    pub faces: bool,
     pub edges: bool,
     pub edge_width: f32,
     pub edge_color: [f32; 4],
@@ -801,7 +804,7 @@ impl Renderer {
                     rp.set_vertex_buffer(1, ib.slice(..));
                     // opaque
                     rp.set_pipeline(&self.pipe_mesh);
-                    for (ci, ch) in gs.chunks.iter().enumerate() {
+                    for (ci, ch) in gs.chunks.iter().enumerate().filter(|_| vs.faces) {
                         let Some(tb) = &ch.tri_ibuf else { continue };
                         rp.set_vertex_buffer(0, ch.vbuf.slice(..));
                         rp.set_index_buffer(tb.slice(..), wgpu::IndexFormat::Uint32);
@@ -842,6 +845,7 @@ impl Renderer {
                             rp.set_bind_group(1, gs.tex_bind(m).unwrap_or(&self.white), &[]);
                             for pass in 0..3 {
                                 match pass {
+                                    0 | 1 if !vs.faces => continue,
                                     0 => rp.set_pipeline(&self.pipe_tr_depth),
                                     1 => rp.set_pipeline(&self.pipe_tr),
                                     _ => {

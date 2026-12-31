@@ -56,32 +56,24 @@ const COPLANAR: u8 = 0;
 const FRONT: u8 = 1;
 const BACK: u8 = 2;
 
-/// Splits `p` by `pl` into the four lists.
-fn split(pl: &Plane, p: &Poly, cf: &mut Vec<Poly>, cb: &mut Vec<Poly>, f: &mut Vec<Poly>, b: &mut Vec<Poly>) {
-    let mut kind = 0u8;
-    let types: Vec<u8> = p
-        .v
-        .iter()
-        .map(|v| {
-            let t = dot(pl.n, *v) - pl.w;
-            let k = if t < -EPS { BACK } else if t > EPS { FRONT } else { COPLANAR };
-            kind |= k;
-            k
-        })
-        .collect();
-    match kind {
+/// Puts `p`, or its parts on each side of `pl`, in `f` and `b`; one in the plane is given back,
+/// with whether it faces the same way.
+fn split(pl: &Plane, p: Poly, f: &mut Vec<Poly>, b: &mut Vec<Poly>) -> Option<(Poly, bool)> {
+    let side = |v: &V3| {
+        let t = dot(pl.n, *v) - pl.w;
+        if t < -EPS { BACK } else if t > EPS { FRONT } else { COPLANAR }
+    };
+    match p.v.iter().fold(0, |k, v| k | side(v)) {
         COPLANAR => {
-            if dot(pl.n, p.plane.n) > 0.0 {
-                cf.push(p.clone())
-            } else {
-                cb.push(p.clone())
-            }
+            let same = dot(pl.n, p.plane.n) > 0.0;
+            return Some((p, same));
         }
-        FRONT => f.push(p.clone()),
-        BACK => b.push(p.clone()),
+        FRONT => f.push(p),
+        BACK => b.push(p),
         _ => {
-            let (mut fv, mut bv) = (Vec::new(), Vec::new());
+            let types: Vec<u8> = p.v.iter().map(side).collect();
             let n = p.v.len();
+            let (mut fv, mut bv) = (Vec::with_capacity(n + 1), Vec::with_capacity(n + 1));
             for i in 0..n {
                 let j = (i + 1) % n;
                 let (ti, tj) = (types[i], types[j]);
@@ -107,6 +99,7 @@ fn split(pl: &Plane, p: &Poly, cf: &mut Vec<Poly>, cb: &mut Vec<Poly>, f: &mut V
             }
         }
     }
+    None
 }
 
 #[derive(Default)]
@@ -138,43 +131,41 @@ impl Node {
         }
         std::mem::swap(&mut self.front, &mut self.back);
     }
-    fn clip_polys(&self, polys: Vec<Poly>) -> Vec<Poly> {
-        let Some(pl) = &self.plane else { return polys };
+    /// The parts of `polys` out of the solid, added to `out`; whether some was in it.
+    fn clip_polys(&self, polys: Vec<Poly>, out: &mut Vec<Poly>) -> bool {
+        let Some(pl) = &self.plane else {
+            out.extend(polys);
+            return false;
+        };
         let (mut f, mut b) = (Vec::new(), Vec::new());
-        for p in &polys {
-            let (mut cf, mut cb) = (Vec::new(), Vec::new());
-            split(pl, p, &mut cf, &mut cb, &mut f, &mut b);
-            f.extend(cf);
-            b.extend(cb);
+        for p in polys {
+            if let Some((p, same)) = split(pl, p, &mut f, &mut b) {
+                if same { f.push(p) } else { b.push(p) }
+            }
         }
-        let mut f = match &self.front {
-            Some(n) => n.clip_polys(f),
-            None => f,
+        let cut = match &self.front {
+            Some(n) => n.clip_polys(f, out),
+            None => {
+                out.extend(f);
+                false
+            }
         };
-        let b = match &self.back {
-            Some(n) => n.clip_polys(b),
-            None => Vec::new(),
-        };
-        f.extend(b);
-        f
-    }
-    fn clip_to(&mut self, bsp: &Node) {
-        self.polys = bsp.clip_polys(std::mem::take(&mut self.polys));
-        if let Some(f) = &mut self.front {
-            f.clip_to(bsp);
-        }
-        if let Some(b) = &mut self.back {
-            b.clip_to(bsp);
+        match &self.back {
+            Some(n) => n.clip_polys(b, out) || cut,
+            None => !b.is_empty() || cut,
         }
     }
-    fn all(&self, out: &mut Vec<Poly>) {
-        out.extend(self.polys.iter().cloned());
-        if let Some(f) = &self.front {
-            f.all(out);
+    /// The same, one the solid takes nothing of kept whole.
+    fn clip_whole(&self, polys: Vec<Poly>) -> Vec<Poly> {
+        let mut out = Vec::new();
+        for p in polys {
+            let n = out.len();
+            if !self.clip_polys(vec![p.clone()], &mut out) {
+                out.truncate(n);
+                out.push(p);
+            }
         }
-        if let Some(b) = &self.back {
-            b.all(out);
-        }
+        out
     }
     fn build(&mut self, polys: Vec<Poly>) {
         if polys.is_empty() {
@@ -182,11 +173,8 @@ impl Node {
         }
         let pl = *self.plane.get_or_insert(polys[0].plane);
         let (mut f, mut b) = (Vec::new(), Vec::new());
-        for p in &polys {
-            let (mut cf, mut cb) = (Vec::new(), Vec::new());
-            split(&pl, p, &mut cf, &mut cb, &mut f, &mut b);
-            self.polys.extend(cf);
-            self.polys.extend(cb);
+        for p in polys {
+            self.polys.extend(split(&pl, p, &mut f, &mut b).map(|c| c.0));
         }
         if !f.is_empty() {
             self.front.get_or_insert_with(Default::default).build(f);
@@ -215,29 +203,39 @@ pub fn subtract(a: (&[[f32; 3]], &[[u32; 3]]), b: (&[[f32; 3]], &[[u32; 3]])) ->
     if a.1.len() > MAX_TRIS || b.1.len() > MAX_TRIS || a.1.is_empty() || b.1.is_empty() {
         return None;
     }
-    let mut na = Node::new(polys_of(a.0, a.1));
-    let mut nb = Node::new(polys_of(b.0, b.1));
+    let flip = |mut l: Vec<Poly>| {
+        l.iter_mut().for_each(Poly::flip);
+        l
+    };
+    // the faces of `a` the box of `b` reaches, less what is in `b` (turned, so that a face on one
+    // of `b`'s goes or stays as its solid does); the others as they are
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for p in b.1.iter().flatten().map(|&i| b.0[i as usize]) {
+        (0..3).for_each(|k| (lo[k], hi[k]) = (lo[k].min(p[k] as f64), hi[k].max(p[k] as f64)));
+    }
+    let reached = |p: &Poly| (0..3).all(|k| p.v.iter().any(|v| v[k] >= lo[k] - EPS) && p.v.iter().any(|v| v[k] <= hi[k] + EPS));
+    let (pa, pb) = (polys_of(a.0, a.1), polys_of(b.0, b.1));
+    let (near, mut polys): (Vec<Poly>, Vec<Poly>) = pa.iter().cloned().partition(reached);
+    polys.extend(flip(Node::new(pb.clone()).clip_whole(flip(near))));
+    // the faces of `b` in `a`, turned
+    let mut na = Node::new(pa);
     na.invert();
-    na.clip_to(&nb);
-    nb.clip_to(&na);
-    nb.invert();
-    nb.clip_to(&na);
-    nb.invert();
-    let mut rest = Vec::new();
-    nb.all(&mut rest);
-    na.build(rest);
-    na.invert();
-    let mut polys = Vec::new();
-    na.all(&mut polys);
-    // back to triangles, vertices shared
+    polys.extend(na.clip_whole(flip(na.clip_whole(pb))));
+    // back to triangles, vertices shared (two a rounding apart may fall in cells side by side)
     let mut pos: Vec<[f32; 3]> = Vec::new();
     let mut idx: std::collections::HashMap<[i64; 3], u32> = Default::default();
     let mut at = |v: V3| -> u32 {
         let k = v.map(|x| (x * 1e6).round() as i64);
-        *idx.entry(k).or_insert_with(|| {
+        if let Some(i) = idx.get(&k) {
+            return *i;
+        }
+        let near = (0..27).filter(|n| *n != 13).find_map(|n| idx.get(&[k[0] + n / 9 - 1, k[1] + n / 3 % 3 - 1, k[2] + n % 3 - 1])).copied();
+        let i = near.unwrap_or_else(|| {
             pos.push(v.map(|x| x as f32));
             (pos.len() - 1) as u32
-        })
+        });
+        idx.insert(k, i);
+        i
     };
     let mut tri = Vec::new();
     for p in &polys {
@@ -250,6 +248,47 @@ pub fn subtract(a: (&[[f32; 3]], &[[u32; 3]]), b: (&[[f32; 3]], &[[u32; 3]])) ->
         }
     }
     (!tri.is_empty()).then_some((pos, tri))
+}
+
+/// The triangles split where another's corner lies inside one of their edges: a cut leaves such
+/// corners, and two faces that meet there would not share an edge.
+pub fn join(pos: &[[f32; 3]], tri: &mut Vec<[u32; 3]>) {
+    let p = |i: u32| pos[i as usize].map(f64::from);
+    let mut seen: std::collections::HashMap<(u32, u32), u32> = Default::default();
+    let edges = |t: [u32; 3]| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])];
+    for &t in tri.iter() {
+        edges(t).iter().for_each(|&(a, b)| *seen.entry((a.min(b), a.max(b))).or_default() += 1);
+    }
+    let alone = |(a, b): (u32, u32)| seen.get(&(a.min(b), a.max(b))).map_or(true, |n| *n == 1);
+    let mut ends: Vec<u32> = seen.iter().filter(|e| *e.1 == 1).flat_map(|e| [e.0 .0, e.0 .1]).collect();
+    ends.sort_unstable_by(|&a, &b| pos[a as usize][0].total_cmp(&pos[b as usize][0]).then(a.cmp(&b)));
+    ends.dedup();
+    const NEAR: f64 = 2e-6;
+    let inside = |(a, b): (u32, u32)| -> Option<u32> {
+        let (o, d) = (p(a), sub(p(b), p(a)));
+        let (l, x0, x1) = (dot(d, d), o[0].min(o[0] + d[0]) - NEAR, o[0].max(o[0] + d[0]) + NEAR);
+        let from = ends.partition_point(|&i| p(i)[0] < x0);
+        ends[from..].iter().copied().take_while(|&i| p(i)[0] <= x1).find(|&i| {
+            let q = sub(p(i), o);
+            let (t, c) = (dot(q, d), cross(q, d));
+            // (not at an end)
+            i != a && i != b && t > NEAR * l.sqrt() && t < l - NEAR * l.sqrt() && dot(c, c) < NEAR * NEAR * l
+        })
+    };
+    // (with the edges to look at: the line that splits a triangle is its two halves' own)
+    let mut todo: Vec<([u32; 3], [bool; 3])> = std::mem::take(tri).into_iter().map(|t| (t, edges(t).map(alone))).collect();
+    while let Some((t, open)) = todo.pop() {
+        match (0..3).filter(|&k| open[k]).find_map(|k| Some((k, inside(edges(t)[k])?))) {
+            Some((k, i)) => {
+                let ([a, b, c], [ab, bc, ca]) = ([0, 1, 2].map(|n| t[(k + n) % 3]), [0, 1, 2].map(|n| open[(k + n) % 3]));
+                if i != c {
+                    todo.push(([a, i, c], [ab, false, ca]));
+                    todo.push(([i, b, c], [ab, bc, false]));
+                }
+            }
+            None => tri.push(t),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -277,5 +316,17 @@ mod tests {
         let b = cube([0.5; 3], [2.0; 3]);
         let (p, t) = subtract((&a.0, &a.1), (&b.0, &b.1)).unwrap();
         assert!((volume(&p, &t).abs() - 0.875).abs() < 1e-4, "{}", volume(&p, &t));
+        // a face the corner does not reach stays whole
+        assert_eq!(t.iter().filter(|t| t.iter().all(|&i| p[i as usize][0] == 0.0)).count(), 2);
+    }
+
+    #[test]
+    fn a_corner_inside_an_edge_splits_its_triangle() {
+        // a square: one half whole, the other in two that meet at the middle of the diagonal
+        let p = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0], [0.5, 0.5, 0.0]];
+        let mut t = vec![[0, 1, 2], [1, 3, 4], [3, 2, 4]];
+        join(&p, &mut t);
+        assert_eq!(t.len(), 4);
+        assert!(t.iter().filter(|t| t.contains(&0)).all(|t| t.contains(&4)), "{t:?}");
     }
 }

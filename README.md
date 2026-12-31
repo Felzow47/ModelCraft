@@ -348,11 +348,13 @@ python3 scripts/package.py              # portable zip
 ```
 produces `dist/ModelCraft-Setup-<version>.exe` and `dist/ModelCraft-<version>-portable.zip`.
 
-**GitHub Actions** (`.github/workflows/ci.yml`): every push runs the tests on Linux and Windows,
-then the full Windows build (native libraries cached), the installer and the portable zip, kept
-as workflow artifacts. A push to `main` also publishes the release `v<version>` with both files;
-bump `version` in `Cargo.toml` for a new release, otherwise the release of the current version is
-replaced by the new build.
+**Publishing a version**: a normal push builds nothing on GitHub. Describe the version in
+[CHANGELOG.md](CHANGELOG.md), under `## Next version` or under its number, push, then start
+*Actions › CI › Run workflow* with the version number (`0.5.0`). The tests, the full Windows build,
+the installer and the portable exe follow, and the release is published with that text. The number
+goes into the program, `Cargo.toml` does not need to change. Pushing a tag (`v0.5.0`) works too. Left
+empty, the run builds without publishing. A version already released is never replaced. After a
+release, rename `## Next version` to its number.
 
 Diagnostic tool: `cargo run --release -p sw-format --example swinfo -- file.SLDASM [--streams] [--obj out.obj]`.
 

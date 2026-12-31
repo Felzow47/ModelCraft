@@ -108,7 +108,7 @@ fn main() {
             st.root
                 .fields
                 .iter()
-                .map(|(k, _)| k.as_str())
+                .map(|(k, _)| *k)
                 .collect::<Vec<_>>()
         );
     }

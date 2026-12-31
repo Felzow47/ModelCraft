@@ -30,12 +30,12 @@ pub enum G {
 #[derive(Debug, Clone, Default)]
 pub struct Obj {
     pub tag: u16,
-    pub fields: Vec<(String, G)>,
+    pub fields: Vec<(&'static str, G)>,
 }
 
 impl Obj {
     pub fn get(&self, k: &str) -> Option<&G> {
-        self.fields.iter().find(|(n, _)| n == k).map(|(_, v)| v)
+        self.fields.iter().find(|(n, _)| *n == k).map(|(_, v)| v)
     }
     pub fn int(&self, k: &str) -> Option<i64> {
         match self.get(k)? {
@@ -175,11 +175,13 @@ impl<'a> Dec<'a> {
         }
         out.tag = tag;
         let s = self.s;
-        for (name, ty) in s.chains.get(&tag)? {
+        let chain = s.chain(tag)?;
+        out.fields.reserve_exact(chain.len());
+        for (name, ty) in chain {
             // extensible storage entity: `ffffffff` and its schema GUID; the body is queued like
             // any deferred object but has no class to read it by (skipped, see `tree`)
-            if ty.b0 == 0x0e && ty.b1 == 1 && name == "m_blob" && u32_at(self.d, p) == Some(0xffff_ffff) && !self.s.chains.contains_key(&u16_at(self.d, p + 4)?) {
-                out.fields.push((name.clone(), G::Raw(self.d.get(p + 4..p + 20)?.to_vec())));
+            if ty.b0 == 0x0e && ty.b1 == 1 && *name == "m_blob" && u32_at(self.d, p) == Some(0xffff_ffff) && self.s.chain(u16_at(self.d, p + 4)?).is_none() {
+                out.fields.push((name, G::Raw(self.d.get(p + 4..p + 20)?.to_vec())));
                 self.pending.push((BLOB, p));
                 p += 20;
                 continue;
@@ -188,7 +190,7 @@ impl<'a> Dec<'a> {
                 Some((g, q)) => {
                     p = q;
                     if let Some(g) = g {
-                        out.fields.push((name.clone(), g));
+                        out.fields.push((name, g));
                     }
                 }
                 None => {
@@ -208,7 +210,7 @@ impl<'a> Dec<'a> {
             return Some((G::P(None), p + 4));
         }
         let t = u16_at(self.d, p + 4)?;
-        if !self.s.chains.contains_key(&t) {
+        if self.s.chain(t).is_none() {
             return None;
         }
         if v == 0xffff_ffff {
@@ -477,44 +479,147 @@ pub fn elements(s: &Schema, d: &[u8], w: usize, want: &dyn Fn(u16) -> bool, mut 
 }
 
 pub fn elements_dbg(s: &Schema, d: &[u8], w: usize, want: &dyn Fn(u16) -> bool, f: &mut dyn FnMut(usize, u16, u32, Tree), fail: &mut dyn FnMut(usize, u16)) {
-    let mut dec = Dec::new(s, d, w);
     if d.len() < 16 + w {
         return;
     }
-    let mut at = 8 + w;
-    while at < d.len() - 6 {
-        let t = u16::from_le_bytes([d[at], d[at + 1]]);
-        if !want(t) {
-            at += 1;
-            continue;
-        }
-        let v = u32::from_le_bytes([d[at + 2], d[at + 3], d[at + 4], d[at + 5]]);
-        if v != 0 && v != 0xffff_ffff {
-            at += 1;
-            continue;
-        }
-        let Some(eid) = dec.id(at - 8 - w) else {
-            at += 1;
-            continue;
-        };
-        let size = u32::from_le_bytes([d[at - 4], d[at - 3], d[at - 2], d[at - 1]]);
-        if !(17..0x1000_0000).contains(&size) || eid <= 0 {
-            at += 1;
-            continue;
-        }
-        dec.limit = at + size as usize;
-        dec.skip_blobs = s.isa(t, "DBView");
-        match dec.tree(t, at + 2) {
-            Some(tr) if tr.id == eid => {
-                let end = tr.end;
-                f(at - 8 - w, t, size, tr);
-                // never past the element (its header size)
-                at = end.min(at + size as usize).max(at + 1);
+    let (mut dec, mut at) = (Dec::new(s, d, w), 8 + w);
+    while let Some(e) = dec.next(&mut at, d.len() - 6, want, fail) {
+        f(e.at - 8 - w, e.t, e.size, e.tree);
+    }
+}
+
+/// An element found: where its tag is, where the search goes on after it.
+struct Found {
+    at: usize,
+    after: usize,
+    t: u16,
+    size: u32,
+    tree: Tree,
+}
+
+impl Dec<'_> {
+    /// The next element whose tag is from `at` on, before `until`. `at` moves on after it.
+    fn next(&mut self, at: &mut usize, until: usize, want: &dyn Fn(u16) -> bool, fail: &mut dyn FnMut(usize, u16)) -> Option<Found> {
+        let (d, w) = (self.d, self.w);
+        while *at < until {
+            let i = *at;
+            *at += 1;
+            let t = u16::from_le_bytes([d[i], d[i + 1]]);
+            if !want(t) {
                 continue;
             }
-            None => fail(at - 8 - w, t),
-            _ => {}
+            let v = u32::from_le_bytes([d[i + 2], d[i + 3], d[i + 4], d[i + 5]]);
+            if v != 0 && v != 0xffff_ffff {
+                continue;
+            }
+            let Some(eid) = self.id(i - 8 - w) else { continue };
+            let size = u32::from_le_bytes([d[i - 4], d[i - 3], d[i - 2], d[i - 1]]);
+            if !(17..0x1000_0000).contains(&size) || eid <= 0 {
+                continue;
+            }
+            self.limit = i + size as usize;
+            self.skip_blobs = self.s.isa(t, "DBView");
+            match self.tree(t, i + 2) {
+                Some(tree) if tree.id == eid => {
+                    // never past the element (its header size)
+                    *at = tree.end.min(i + size as usize).max(i + 1);
+                    return Some(Found { at: i, after: *at, t, size, tree });
+                }
+                None => fail(i - 8 - w, t),
+                _ => {}
+            }
         }
-        at += 1;
+        None
+    }
+}
+
+/// `elements`, decoded by several threads: the same elements in the same order, given to `f` by
+/// this thread.
+pub fn elements_par(s: &Schema, d: &[u8], w: usize, want: &(dyn Fn(u16) -> bool + Sync), f: impl FnMut(usize, u16, u32, Tree)) {
+    elements_by(s, d, w, want, 1 << 20, f)
+}
+
+/// `elements_par` by stretches of `stretch` bytes.
+fn elements_by(s: &Schema, d: &[u8], w: usize, want: &(dyn Fn(u16) -> bool + Sync), stretch: usize, mut f: impl FnMut(usize, u16, u32, Tree)) {
+    if d.len() < 16 + w {
+        return;
+    }
+    let (start, end) = (8 + w, d.len() - 6);
+    let n = (end - start).div_ceil(stretch);
+    let threads = std::thread::available_parallelism().map_or(1, |t| t.get()).min(16).min(n);
+    std::thread::scope(|sc| {
+        // each thread takes its turn; a few stretches ahead at most, their trees are large
+        let turns: Vec<_> = (0..threads)
+            .map(|k| {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<Found>, usize)>(1);
+                sc.spawn(move || {
+                    let mut dec = Dec::new(s, d, w);
+                    for i in (k..n).step_by(threads) {
+                        let mut at = start + i * stretch;
+                        let until = (at + stretch).min(end);
+                        let found = std::iter::from_fn(|| dec.next(&mut at, until, want, &mut |_, _| {})).collect();
+                        if tx.send((found, at)).is_err() {
+                            return;
+                        }
+                    }
+                });
+                rx
+            })
+            .collect();
+        let mut dec = Dec::new(s, d, w);
+        // where the search in one go would be
+        let mut at = start;
+        for i in 0..n {
+            // (a thread stopped by a panic: the scope passes it on)
+            let Ok((found, stop)) = turns[i % threads].recv() else { return };
+            for e in found {
+                // a stretch may start inside an element of the one before and find in it what is
+                // no element: searched again from the right place, until both searches meet
+                while e.at < at && at < e.after {
+                    match dec.next(&mut at, e.after, want, &mut |_, _| {}) {
+                        Some(x) => f(x.at - 8 - w, x.t, x.size, x.tree),
+                        None => break,
+                    }
+                }
+                if e.at >= at {
+                    at = e.after;
+                    f(e.at - 8 - w, e.t, e.size, e.tree);
+                }
+            }
+            at = at.max(stop);
+        }
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn elements_on_threads_are_the_same() {
+    // two classes, the second with its id (64 bits) and an array of u32
+    let field = |n: &str, b0: u8, b1: u8| [&(n.len() as u32).to_le_bytes()[..], n.as_bytes(), &[b0, b1, 0, 0]].concat();
+    let class = |n: &str, f: &[Vec<u8>]| [&(n.len() as u16).to_le_bytes()[..], n.as_bytes(), &[0; 6], &(f.len() as u32).to_le_bytes(), &f.concat(), &[0; 4]].concat();
+    let s = Schema::parse(&[class("Other", &[]), class("Elt", &[field("m_id", 0x0b, 0), field("m_v", 5, 0x50)])].concat());
+    let t = s.tag_of("Elt").unwrap();
+    let element = |id: i64, v: &[u8]| {
+        let body = [&id.to_le_bytes()[..], &(v.len() as u32 / 4).to_le_bytes(), v].concat();
+        // (padded: a body starts with 0 or ffffffff after its tag, here the id's low half)
+        [&id.to_le_bytes()[..], &[0; 4], &(body.len() as u32 + 8).to_le_bytes(), &t.to_le_bytes(), &body].concat()
+    };
+    // elements holding what looks like others, some reaching past their end
+    let mut d = Vec::new();
+    for k in 1..60i64 {
+        let mut inner = [element(k << 34, &[7; 12]), element(k << 35, &[0; 40])].concat();
+        inner.truncate(inner.len() - (k as usize % 9) * 4);
+        inner.resize(inner.len().next_multiple_of(4), 0);
+        d.extend(element(k << 32, &inner));
+        d.extend(vec![0; k as usize % 5]);
+    }
+    d.extend([0; 32]);
+    let mut all = Vec::new();
+    elements(&s, &d, 8, &|x| x == t, |at, _, size, tr| all.push((at, size, tr.id, tr.end)));
+    assert!(all.len() >= 59);
+    for stretch in [5, 16, 61, 150, 1000, 1 << 20] {
+        let mut par = Vec::new();
+        elements_by(&s, &d, 8, &|x| x == t, stretch, |at, _, size, tr| par.push((at, size, tr.id, tr.end)));
+        assert_eq!(par, all, "stretch {stretch}");
     }
 }

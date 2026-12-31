@@ -16,8 +16,10 @@
 
 use crate::rvt_browser::Schema;
 use crate::rvt_geom::{Obj, Tree, G};
+use crate::rvt_schedule::Spec;
 use crate::rvt_shape::{curve_points, Mesh, Trf};
 use crate::det::HashMap;
+use std::sync::Arc;
 use sw_format::{Fill2d, Image2d, Rgba, Sheet2d, Stroke2d, Text2d, ViewFrame, Viewport2d};
 
 const FEET: f64 = 0.3048;
@@ -34,6 +36,19 @@ fn sub(a: V3, b: V3) -> V3 {
 fn dot(a: V3, b: V3) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
+/// A debug switch's value. The environment is read once: asked for each element of each view,
+/// Windows took longer to answer than the views to draw.
+fn switch(name: &str) -> Option<&'static str> {
+    static ENV: std::sync::LazyLock<HashMap<String, String>> = std::sync::LazyLock::new(|| std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect());
+    ENV.get(name).map(|v| v.as_str())
+}
+
+/// Whether sheet or view `id` is drawn: always, unless RVT_ONLY=<id,id…> names the only ones
+/// wanted (diagnostics: one drawing without the others).
+fn debug_only(id: i64) -> bool {
+    std::env::var("RVT_ONLY").map_or(true, |v| v.split(',').any(|x| x.trim() == id.to_string()))
+}
+
 fn num(o: &Obj, k: &str) -> Option<f64> {
     match o.get(k)? {
         G::F(v) if v.is_finite() => Some(*v),
@@ -57,7 +72,7 @@ pub fn rtf_text(b: &[u8]) -> String {
 /// [`rtf_text`], whether most of the text is bold (`\b`), and the parts of it written their own
 /// way (bold `\b`, italic `\i`, underlined `\ul`, superscript `\super`, subscript `\sub`),
 /// covering it in order; its letters in capitals where `\caps` says so (ASCII ones only, as
-/// Revit prints them: "RéGULATEUR").
+/// Revit prints them: "CAFé").
 fn rtf_parse(b: &[u8]) -> (String, bool, Vec<sw_format::TextSpan>) {
     fn cp1252(c: u8) -> char {
         const HI: [u16; 32] = [
@@ -201,7 +216,7 @@ fn rtf_parse(b: &[u8]) -> (String, bool, Vec<sw_format::TextSpan>) {
     }
     count(&out, seen, was, &mut spans);
     // (RichEdit's last \par ends the last paragraph; empty paragraphs before it are lines Revit
-    // lays out: AC-100's notes end with one, set a line higher above their bottom anchor)
+    // lays out: a note ending with one is set a line higher above its bottom anchor)
     let text = out.trim_end_matches(['\0', ' ']);
     let text = text.strip_suffix('\n').unwrap_or(text).trim_end_matches(' ').to_string();
     // (the parts cut to the text kept)
@@ -220,7 +235,7 @@ fn rtf_parse(b: &[u8]) -> (String, bool, Vec<sw_format::TextSpan>) {
 }
 
 /// A rich text's paragraph left indent (`\liN`, twips), in feet on paper; 0 without one.
-/// shortcut: the first one stands for every paragraph (the one note with any, P-601's).
+/// shortcut: the first one stands for every paragraph (only one note seen with any).
 fn rtf_indent(b: &[u8]) -> f64 {
     b.windows(3).enumerate().filter(|(_, w)| w == b"\\li").find_map(|(i, _)| {
         let d: String = b[i + 3..].iter().take_while(|c| c.is_ascii_digit() || **c == b'-').map(|&c| c as char).collect();
@@ -235,9 +250,11 @@ fn int_param(tr: &Tree, id: i64) -> Option<i64> {
     tr.objs.iter().flat_map(|o| o.list("m_paramSet").iter()).find(|p| p.int("m_paramId") == Some(id)).and_then(|p| p.int("m_value"))
 }
 
-/// Categories of duct and pipe insulation (`OST_DuctInsulations`, `OST_PipeInsulations`).
+/// Categories of duct and pipe insulation (`OST_DuctInsulations`, `OST_PipeInsulations`) and of
+/// duct linings.
 const DUCT_INSULATION: i64 = -2008123;
 const PIPE_INSULATION: i64 = -2008122;
+const DUCT_LINING: i64 = -2008124;
 /// A view's detail level (`VIEW_DETAIL_LEVEL`: 1 coarse, 2 medium, 3 fine).
 const VIEW_DETAIL_LEVEL: i64 = -1011002;
 
@@ -246,7 +263,7 @@ const VIEW_DETAIL_LEVEL: i64 = -1011002;
 const VIEWER_SHEET_NUMBER: i64 = -1006601;
 const VIEWER_DETAIL_NUMBER: i64 = -1006602;
 const VIEW_NAME: i64 = -1005112;
-/// A view's "Family and Type", e.g. "Coupes (DE_AC_BS)".
+/// A view's "Family and Type", e.g. "Coupes (Wall Section)".
 const VIEW_TYPE: i64 = -1012106;
 const LEVELS: i64 = -2000240;
 /// A view mark's reference label ("Sim": a reference to an existing view).
@@ -346,8 +363,8 @@ fn uncovered(segs: &[[V3; 2]], owner: &[u32], covers: &dyn Fn(u32) -> bool, tol:
 
 /// Keynotes numbered by sheet, as Revit does: the distinct keys shown, in the order their
 /// first keynote was placed (element id), 1, 2…
-fn number_keys(out: &mut Sheet2d) {
-    let keys = key_order(out, false);
+/// (`keys`: them in that order; one not in it has no number yet, and Revit shows none.)
+fn number_keys(out: &mut Sheet2d, keys: &[String]) {
     // (the keynotes of tags not shown only took their numbers)
     out.texts.retain(|t| t.height > 0.0 || marked_key(&t.text).is_none());
     for t in out.texts.iter_mut() {
@@ -386,16 +403,61 @@ const KEYNOTE_NUMBER: i64 = -1140421;
 /// Categories drawn in their MEP system's colour: ducts, pipes, flex ducts and pipes, their
 /// fittings and accessories, air terminals (not equipment, often on several systems).
 /// The categories whose elements hidden by others of them are drawn as hidden lines (ducts,
-/// pipes, their fittings, accessories, flexible ones and insulation).
-const MEP_HIDDEN_LINES: [i64; 10] = [-2008000, -2008010, -2008016, -2008020, -2008044, -2008049, -2008050, -2008055, -2008123, -2008122];
+/// pipes, their fittings, accessories, flexible ones, insulation, air terminals, cable trays and conduits).
+const MEP_HIDDEN_LINES: [i64; 15] = [-2008013, -2008126, -2008128, -2008130, -2008132, -2008000, -2008010, -2008016, -2008020, -2008044, -2008049, -2008050, -2008055, -2008123, -2008122];
+
+/// Whether a face passes behind a point (z towards the viewer).
+fn face_behind(t: &[V3; 3], p: V3) -> bool {
+    let [a, b, c] = *t;
+    let det = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    if det.abs() < 1e-12 {
+        return false;
+    }
+    let u = ((p[0] - a[0]) * (c[1] - a[1]) - (p[1] - a[1]) * (c[0] - a[0])) / det;
+    let v = ((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])) / det;
+    u >= 0.0 && v >= 0.0 && u + v <= 1.0 && a[2] + u * (b[2] - a[2]) + v * (c[2] - a[2]) < p[2]
+}
+
+/// The project's MEP hidden lines (Mechanical settings; `RbsMechanicalDisplayAppInfo`, stored in
+/// `/Global/Latest` after this GUID and "Revit"): drawn or not, their line style, and the gap
+/// left in a line outside what hides it (paper feet).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MepHidden {
+    draw: bool,
+    style: i64,
+    outside: f64,
+}
+
+impl MepHidden {
+    const GUID: [u8; 16] = [0x06, 0xf8, 0x2f, 0xe4, 0x1d, 0x49, 0x17, 0x4b, 0x9a, 0xfb, 0xea, 0x05, 0x1d, 0x5e, 0xbb, 0x76];
+
+    fn find(d: &[u8], id_width: usize) -> Option<MepHidden> {
+        // the GUID, a UTF-16 name, a u32, the inside, outside and single line gaps, the style
+        let p = d.windows(16).position(|w| w == Self::GUID)? + 16;
+        let len = u32::from_le_bytes(d.get(p..p + 4)?.try_into().ok()?) as usize;
+        let p = p + 4 + len.min(64) * 2 + 4;
+        let outside = f64::from_le_bytes(d.get(p + 8..p + 16)?.try_into().ok()?);
+        let q = p + 24;
+        let style = if id_width == 8 { i64::from_le_bytes(d.get(q..q + 8)?.try_into().ok()?) } else { i32::from_le_bytes(d.get(q..q + 4)?.try_into().ok()?) as i64 };
+        let draw = *d.get(q + id_width)?;
+        (draw < 2 && (0.0..0.1).contains(&outside)).then_some(MepHidden { draw: draw == 1, style, outside })
+    }
+}
+
 /// Hidden lines (`<Hidden>`, "Lignes cachées"), and a dashed pattern when it has none.
 const HIDDEN_LINES: i64 = -2000066;
 const HIDDEN_PATTERN: i64 = -3000011;
 /// Ducts, flexible ducts, pipes, flexible pipes.
 const DUCTS: i64 = -2008000;
+/// Line pattern of the lines of a surface pattern (solid).
+const SURFACE_PATTERN: i64 = i64::MIN;
 const FLEX_DUCTS: i64 = -2008020;
 const PIPES: i64 = -2008044;
 const FLEX_PIPES: i64 = -2008050;
+const FLEX_DUCT_CENTER_LINE: i64 = -2008021;
+const FLEX_PIPE_CENTER_LINE: i64 = -2008051;
+/// Distance on paper between the folds of a flexible duct (metres; measured at 1:50).
+const FLEX_STEP: f64 = 0.001387;
 /// The categories a plan shows above its cut plane, up to its top clip plane (seen in Revit:
 /// ducts, pipes, their fittings, accessories, insulation, flexible ones, air terminals, and
 /// the like: equipment, cable trays, conduits, sprinklers; a family nested in one of them, as
@@ -403,6 +465,15 @@ const FLEX_PIPES: i64 = -2008050;
 const ABOVE_CUT: [i64; 20] = [
     -2008000, -2008010, -2008016, -2008020, -2008013, -2008123, -2008124, -2008044, -2008049, -2008050, -2008055, -2008122, -2001140, -2008130, -2008126, -2008132, -2008128, -2008099, -2008001, -2008066,
 ];
+/// The other categories of the MEP disciplines: plumbing, electrical and lighting fixtures,
+/// electrical equipment, the devices (telephone, nurse call, security, communication, data, fire
+/// alarm, lighting), fabrication parts.
+const MEP_OTHER: [i64; 15] = [
+    -2001160, -2001060, -2001120, -2001040, -2008075, -2008077, -2008079, -2008081, -2008083, -2008085, -2008087, -2008193, -2008203, -2008208, -2008212,
+];
+/// A view's discipline (built-in parameter): 1 architectural, 2 structural, 4 mechanical,
+/// 8 electrical, 16 plumbing, 4095 coordination.
+const P_DISCIPLINE: i64 = -1005163;
 /// Plumbing fixtures (`OST_PlumbingFixtures`).
 const PLUMBING_FIXTURES: i64 = -2001160;
 /// Sprinklers (`OST_Sprinklers`).
@@ -413,7 +484,12 @@ const SHEET_CURRENT_REVISION: i64 = -1007412;
 const REVISIONS: i64 = -2006070;
 /// A duct's centre line and the rise / drop symbols of ducts and pipes (subcategories).
 const DUCT_CENTER_LINE: i64 = -2008001;
-const DUCT_RISE_DROP: i64 = -2008062;
+const PIPE_CENTER_LINE: i64 = -2008045;
+/// The centre lines of duct and pipe fittings (subcategories).
+const FITTING_CENTER_LINES: [i64; 2] = [-2008066, -2008072];
+const DUCT_RISE: i64 = -2008036;
+const DUCT_DROP: i64 = -2008062;
+const PIPE_RISE: i64 = -2008054;
 const PIPE_RISE_DROP: i64 = -2008069;
 /// A text type's tab stops (`TEXT_TAB_SIZE`).
 const TEXT_TAB_SIZE: i64 = -1006326;
@@ -454,6 +530,8 @@ const LINE_BOX: f64 = 1.57;
 /// A text as stored (`TextNoteData`, `TagNoteData`, `TextNote`), in its own coordinates (feet).
 #[derive(Clone, Debug)]
 struct RawText {
+    /// The element it is, or is in.
+    id: i64,
     orig: V3,
     base: V3,
     /// Its up direction (`m_upVec`), when stored: a text in a vertical plane has no other.
@@ -485,7 +563,7 @@ struct RawText {
 impl RawText {
     /// Its horizontal alignment, 0 / 1 / 2 left / centre / right: its flags 64 / 128 / 256 (the
     /// low bits 0 / 1 / 2 say how it reads in its own document: turned there, the other side,
-    /// P-608's "Th" and "M" right of their anchor in a family, left in it).
+    /// a family's text written right of its anchor there, left of it once placed).
     fn halign(&self) -> u8 {
         match self.flags & 0x1c0 {
             0x100 => 2,
@@ -557,7 +635,7 @@ fn raw_text(o: &Obj, tr: &Tree) -> Option<RawText> {
     let xyz = |l: &Obj, k: &str| v3(l.fs(k)).or_else(|| l.obj(k).and_then(|x| v3(x.fs("m_xyz"))));
     let leaders = o.ptrs("m_leaders").iter().filter_map(|&i| tr.objs.get(i)).filter_map(|l| Some([xyz(l, "m_anchor")?, xyz(l, "m_elbow")?, xyz(l, "m_end")?])).collect();
     let width = num(o, "m_trueWidth").filter(|w| w.is_finite() && *w > 0.0).unwrap_or(0.0);
-    Some(RawText { orig, base, up, height, flags, attr: o.int("m_attrId").unwrap_or(-1), bold, wrap, width, indent, leaders, text, params, seps, fmts, spans })
+    Some(RawText { id: tr.id, orig, base, up, height, flags, attr: o.int("m_attrId").unwrap_or(-1), bold, wrap, width, indent, leaders, text, params, seps, fmts, spans })
 }
 
 /// A schedule's stored table: title / header sections (rows heights, column widths, cells).
@@ -580,6 +658,9 @@ struct Table {
     /// row before the body (true for stored tables without these settings).
     grid: bool,
     outline: bool,
+    /// The line styles (categories) of its body's grid and of its outline.
+    grid_line: i64,
+    outline_line: i64,
     headers: bool,
     spacer: bool,
     /// The look of its cells by (section, row, column), and of its body's columns.
@@ -594,6 +675,8 @@ struct Table {
     /// What a schedule lists, to compute its rows again (its stored rows are those Revit last
     /// computed, maybe stale): see [`Spec`].
     spec: Option<Spec>,
+    /// The body's rows from this one on are computed: they look as their fields say.
+    computed: usize,
     /// Merged cells (`m_cover*` of each cell): an area's first cell (section, row, column) ->
     /// how many more columns and rows it covers; the other cells of an area; whether the
     /// table says how its cells merge at all.
@@ -618,51 +701,8 @@ struct CellLook {
     background: Option<[u8; 3]>,
     color: [u8; 3],
     angle: f64,
-}
-
-/// A schedule's definition (`ScheduleSchema`): the category it lists, its fields (id, hidden,
-/// the parameters it shows: one, or several combined, each with its prefix, suffix and the
-/// separator after it; its own number format), its filters (field, kind, text) and its sort
-/// fields (field, descending, grouped).
-#[derive(Clone, Debug, Default)]
-struct Spec {
-    category: i64,
-    fields: Vec<(i64, bool, Vec<(String, i64, String, String)>, Option<(crate::rvt_annot::Fmt, bool)>)>,
-    filters: Vec<(i64, i64, Option<String>)>,
-    sorts: Vec<(i64, bool, bool)>,
-}
-
-impl Spec {
-    fn of(sc: &Obj, tr: &Tree) -> Option<Spec> {
-        let ids: Vec<i64> = sc.list("m_fieldIds").iter().map(|o| o.int("m_id").unwrap_or(-1)).collect();
-        let fields = sc
-            .ptrs("m_pFields")
-            .iter()
-            .enumerate()
-            .filter_map(|(k, &i)| Some((k, tr.objs.get(i)?)))
-            .map(|(k, f)| {
-                let parts: Vec<(String, i64, String, String)> = match f.list("m_combineParameters") {
-                    [] => vec![(String::new(), f.int("m_paramElemId").unwrap_or(-1), String::new(), String::new())],
-                    l => l.iter().map(|c| (text_of(c, "m_prefix").unwrap_or_default(), c.int("m_paramId").unwrap_or(-1), text_of(c, "m_suffix").unwrap_or_default(), text_of(c, "m_separator").unwrap_or_default())).collect(),
-                };
-                let fmt = f.ptr("m_pFormatOptions").and_then(|i| tr.objs.get(i)).and_then(|o| crate::rvt_annot::Fmt::of(o).map(|x| (x, o.int("m_unitSymbol").is_some_and(|s| s != 0))));
-                (ids.get(k).copied().unwrap_or(-1), f.int("m_hidden").unwrap_or(0) != 0, parts, fmt)
-            })
-            .collect();
-        let filters = sc
-            .ptrs("m_filterArr")
-            .iter()
-            .filter_map(|&i| tr.objs.get(i))
-            .map(|f| (f.obj("m_fieldId").and_then(|x| x.int("m_id")).unwrap_or(-1), f.int("m_filterType").unwrap_or(-1), f.obj("m_value").and_then(|v| v.obj("m_str")).and_then(|x| text_of(x, "m_str"))))
-            .collect();
-        let sorts = sc
-            .ptrs("m_sortFieldArr")
-            .iter()
-            .filter_map(|&i| tr.objs.get(i))
-            .map(|f| (f.obj("m_fieldId").and_then(|x| x.int("m_id")).unwrap_or(-1), f.int("m_sortOrder").unwrap_or(0) != 0, f.int("m_groupingFlags").unwrap_or(0) != 0))
-            .collect();
-        Some(Spec { category: sc.int("m_categoryId")?, fields, filters, sorts })
-    }
+    /// The line styles (categories; -1 no line) of its left, right, top and bottom borders.
+    borders: Option<[i64; 4]>,
 }
 
 /// The look a `TableCellStyle` gives.
@@ -680,8 +720,19 @@ fn cell_look(o: &Obj) -> CellLook {
         valign: o.int("m_verticalAlignment").unwrap_or(4),
         background: bg,
         color: o.int("m_textColor").filter(|c| (0..1 << 24).contains(c)).map_or([0; 3], rgb),
-        // (tenths of a degree, as Windows fonts turn: AC-101's headings, 900, read upwards)
+        // (tenths of a degree, as Windows fonts turn: a heading at 900 reads upwards)
         angle: num(o, "m_textOrientation").unwrap_or(0.0) / 10.0,
+        borders: o.int("m_borderLeftLineStyle").zip(o.int("m_borderRightLineStyle")).zip(o.int("m_borderTopLineStyle").zip(o.int("m_borderBottomLineStyle"))).map(|((l, r), (t, b))| [l, r, t, b]),
+    }
+}
+
+impl Table {
+    /// Whether it draws its grid and its outline, and in which lines (its `ScheduleSchema`).
+    fn set_lines(&mut self, sc: &Obj) {
+        self.grid = sc.int("m_showGridLines").is_none_or(|v| v != 0);
+        self.outline = sc.int("m_showOutline").is_none_or(|v| v != 0);
+        self.grid_line = sc.int("m_bodyGridCategoryId").unwrap_or(THIN_LINES);
+        self.outline_line = sc.int("m_outlineGridCategoryId").unwrap_or(THIN_LINES);
     }
 }
 
@@ -696,6 +747,8 @@ impl Default for Table {
             pitch: 0.0,
             grid: true,
             outline: true,
+            grid_line: THIN_LINES,
+            outline_line: THIN_LINES,
             headers: true,
             spacer: false,
             looks: HashMap::default(),
@@ -704,12 +757,19 @@ impl Default for Table {
             fields: Vec::new(),
             revisions: false,
             spec: None,
+            computed: usize::MAX,
             spans: HashMap::default(),
             covered: Default::default(),
             merges: false,
         }
     }
 }
+
+/// A schedule row's height, over its text's size.
+const ROW: f64 = 1.475;
+
+/// The project's thin lines, the lines of a schedule unless it says otherwise.
+const THIN_LINES: i64 = -2000042;
 
 /// Row height Revit draws for a schedule text of `pt` points: 1.92 x the size (measured on a
 /// 9 pt title block revision schedule: 0.240 in rows, stored rows of 0.167 in drawn as 0.240).
@@ -728,6 +788,7 @@ fn symbol_table(d: &Obj, tr: &Tree) -> Option<Table> {
     if let Some(sc) = schema {
         t.fields = sc.ptrs("m_pFields").iter().filter_map(|&i| tr.objs.get(i)).filter(|f| f.int("m_hidden").unwrap_or(0) == 0).map(|f| f.int("m_paramElemId").unwrap_or(-1)).collect();
         t.revisions = sc.int("m_categoryId") == Some(REVISIONS);
+        t.set_lines(sc);
     }
     if d.int("m_isFixedHeight").unwrap_or(0) != 0 {
         t.fixed = num(d, "m_segZeroHeight").filter(|h| *h > 0.0 && *h < 10.0);
@@ -839,6 +900,19 @@ struct Crop {
     annot_off: [f64; 4],
 }
 
+impl ViewInfo {
+    /// Its surfaces have their materials' colours.
+    fn shaded(&self) -> bool {
+        self.surfaces > 2
+    }
+
+    /// Revit prints it as a picture, where the centre line of a duct or pipe is inside its
+    /// body, unseen.
+    fn pictured(&self) -> bool {
+        self.shadows || self.shaded()
+    }
+}
+
 #[derive(Default, Debug, Clone)]
 struct ViewInfo {
     name: String,
@@ -848,6 +922,8 @@ struct ViewInfo {
     detail: i64,
     /// The detail level it sets some categories to (`m_detailLevels`: category, level).
     cat_detail: Vec<(i64, i64)>,
+    /// The categories whose surfaces it makes transparent (`GraphicOverrides.m_surfacesTransparency`).
+    clear_cats: Vec<i64>,
     class: String,
     horz: Option<V3>,
     vert: Option<V3>,
@@ -868,6 +944,20 @@ struct ViewInfo {
     /// (`IckyExcludedCategoriesSetPtrWrapper.m_categoryIds`).
     hidden: crate::det::HashSet<i64>,
     hidden_cats: crate::det::HashSet<i64>,
+    /// It casts shadows (`ViewDisplayMgr.m_shadows`): nothing hidden is dashed.
+    shadows: bool,
+    /// How it shows surfaces (`ViewDisplayMgr.m_model.m_surfaces`: 1 wireframe, 2 hidden line,
+    /// 4 shaded, 7 consistent colours, 8 realistic).
+    surfaces: i64,
+    /// Whether it shows the edges of its surfaces (`ViewDisplayMgr.m_model.m_edges`).
+    edges: bool,
+    /// Of the mechanical, electrical or plumbing discipline: only MEP elements have faces there,
+    /// the others show their lines alone and hide nothing (one view exported in each discipline).
+    mep: bool,
+    /// Its sunlight's intensity (`ViewDisplayMgr.m_lights.m_sunlightIntensity`, 0 to 100).
+    sun: i64,
+    /// The categories its visibility settings halftone (`GraphicOverrides.m_halftones`).
+    halftone_cats: crate::det::HashSet<i64>,
     /// Workset visibility set in this view (`WorksetVisibilityViewSettings`: workset GUID →
     /// hidden), and the worksets it hides once resolved against the global setting.
     ws_set: HashMap<[u8; 16], bool>,
@@ -930,6 +1020,8 @@ struct FilterUse {
     pattern: Option<i64>,
     fill: Option<(i64, [u8; 3])>,
     halftone: bool,
+    /// surfaces see-through: they hide nothing
+    clear: bool,
 }
 
 /// The graphics the filters of a view give an element.
@@ -941,11 +1033,71 @@ struct Look {
     pattern: Option<i64>,
     fill: Option<(i64, [u8; 3])>,
     halftone: bool,
+    clear: bool,
 }
 
-/// A colour halftoned as Revit draws it on white paper (halfway to white).
-fn halftone(c: [u8; 3]) -> [u8; 3] {
-    c.map(|x| ((x as u16 + 255) / 2) as u8)
+/// A duct's rise/drop symbol, the lines in its section and the half of it filled, from its system
+/// type's setting: 5 "/" over a filled lower right half, 7 "\\" over a filled lower left half, 6
+/// "\\", 9 a Y (both diagonals, less the half towards the top left corner); a pipe's: 11 a yin
+/// yang, 12 one filled on its left, others the circle alone. `section`: the
+/// rectangle's corners in turn, else a circle of radius `r`.
+fn rise_drop(setting: i64, c: P2, r: f64, section: Option<[P2; 4]>) -> (Vec<[P2; 2]>, Vec<[P2; 3]>) {
+    // its half axes, upright on the page (the side nearest the page's horizontal first)
+    let (x, y) = match section {
+        None => ([r * std::f64::consts::FRAC_1_SQRT_2, 0.0], [0.0, r * std::f64::consts::FRAC_1_SQRT_2]),
+        Some(q) => {
+            let half = |a: P2, b: P2| [(b[0] - a[0]) * 0.5, (b[1] - a[1]) * 0.5];
+            let (u, v) = (half(q[0], q[1]), half(q[1], q[2]));
+            let slope = |p: P2| p[0].abs() / p[0].hypot(p[1]).max(1e-12);
+            // (at 45 degrees, the side falling to the right)
+            let first = if (slope(u) - slope(v)).abs() < 1e-3 { u[0] * u[1] < 0.0 } else { slope(u) > slope(v) };
+            let (x, y) = if first { (u, v) } else { (v, u) };
+            (if x[0] < 0.0 { x.map(|k| -k) } else { x }, if y[1] < 0.0 { y.map(|k| -k) } else { y })
+        }
+    };
+    let at = |i: f64, j: f64| [c[0] + x[0] * i + y[0] * j, c[1] + x[1] * i + y[1] * j];
+    let (tl, tr, bl, br) = (at(-1.0, 1.0), at(1.0, 1.0), at(-1.0, -1.0), at(1.0, -1.0));
+    // (half a disc, from one end of the diagonal counterclockwise to the other)
+    let disc = |from: f64| (0..24).map(move |i| [i, i + 1].map(|k| (from + 7.5 * k as f64).to_radians())).map(move |[t, u]| [c, [c[0] + r * t.cos(), c[1] + r * t.sin()], [c[0] + r * u.cos(), c[1] + r * u.sin()]]).collect();
+    match setting {
+        5 => (vec![[bl, tr]], if section.is_some() { vec![[bl, br, tr]] } else { disc(225.0) }),
+        6 => (vec![[tl, br]], Vec::new()),
+        9 => (vec![[bl, tr], [c, br]], Vec::new()),
+        11 | 12 => {
+            // (down the S from the circle's top: a half circle to the right, one to the left)
+            let half = r * 0.5;
+            let s: Vec<P2> = (0..=24)
+                .map(|i| {
+                    let t = (90.0 - 15.0 * (i % 12) as f64).to_radians();
+                    match i {
+                        0..=11 => [c[0] + half * t.cos(), c[1] + half + half * t.sin()],
+                        24 => [c[0], c[1] - r],
+                        _ => [c[0] - half * t.cos(), c[1] - half + half * t.sin()],
+                    }
+                })
+                .collect();
+            // (between the S and the circle's left side, height by height)
+            let left = |p: P2| [c[0] - (r * r - (p[1] - c[1]).powi(2)).max(0.0).sqrt(), p[1]];
+            let fill = if setting == 12 { s.windows(2).flat_map(|w| [[w[0], left(w[0]), left(w[1])], [w[0], left(w[1]), w[1]]]).collect() } else { Vec::new() };
+            (s.windows(2).map(|w| [w[0], w[1]]).collect(), fill)
+        }
+        1 | 13..=16 => (Vec::new(), Vec::new()),
+        // shortcut: 8, on no sheet, as 6 is to 7, revisit when a file shows it
+        8 => (vec![[bl, tr]], Vec::new()),
+        _ => (vec![[tl, br]], if section.is_some() { vec![[tl, bl, br]] } else { disc(135.0) }),
+    }
+}
+
+/// Whether a box from height `z.0` to `z.1` (either way up) reaches between a plan's view
+/// `depth` and its `cut` plane.
+fn reaches(z: (f64, f64), depth: f64, cut: f64) -> bool {
+    cut >= z.0.min(z.1) - 1e-6 && depth <= z.0.max(z.1) + 1e-6
+}
+
+/// A colour halftoned as Revit prints it on white paper: 7/15 of white over 8/15 of it (black
+/// to 119; one off for a few values).
+pub(crate) fn halftone(c: [u8; 3]) -> [u8; 3] {
+    c.map(|x| (119 + x as u16 * 8 / 15) as u8)
 }
 
 /// A grid line (`Grid`): its ends in plan (feet), the heights its plane spans, its type.
@@ -1139,12 +1291,20 @@ impl Clip {
     }
 }
 
+/// Whether solids from `a` to `b` along a plan's axis are wholly under its depth (`down`: the
+/// axis looks down). One reaching the depth itself is in: 0.001 ft for rounding.
+fn under_depth(a: f64, b: f64, k: &Clip, down: bool) -> bool {
+    if down { a > k.hi[2] + 1e-3 } else { b < k.lo[2] - 1e-3 }
+}
+
 /// Collects the sheet content, partition by partition (see [`Sheets::take`]).
 #[derive(Default)]
 pub struct Sheets {
     /// Revit's own words (a room "Not Enclosed"…) in French: the file was saved in French.
     /// shortcut: Revit writes them in its UI language; the file's save locale stands in for it.
     pub french: bool,
+    /// What the elements are and the values of their parameters.
+    pub(crate) params: crate::rvt_params::Params,
     symbols: HashMap<i64, Sym>,
     /// (owner view, symbol, transform)
     instances: Vec<(i64, i64, Trf)>,
@@ -1189,11 +1349,13 @@ pub struct Sheets {
     /// a shared family nested in another, placed in the project -> its host's instance
     /// (`m_superInstanceId`)
     hosts: HashMap<i64, i64>,
+    /// how ducts and pipes hidden by others are drawn, when the file says it
+    mep_hidden: Option<MepHidden>,
     sym_ints: HashMap<i64, HashMap<i64, i64>>,
     /// insulation: (element, thickness in feet, its category), and once drawing starts, the
-    /// insulation of each duct or pipe
+    /// insulation of each duct, pipe or fitting (with its own id)
     insulations: Vec<(i64, f64, i64)>,
-    insulated: std::sync::OnceLock<HashMap<i64, (f64, i64)>>,
+    insulated: std::sync::OnceLock<HashMap<i64, (f64, i64, i64)>>,
     /// family document -> the families placed in it (index), once drawing starts
     nested_by: std::sync::OnceLock<HashMap<i64, Vec<usize>>>,
     /// (view, datum) -> how the view shows it
@@ -1210,9 +1372,16 @@ pub struct Sheets {
     /// element -> its MEP system, system -> its type, type -> its line colour
     elem_systems: HashMap<i64, i64>,
     /// elements joined to several MEP systems (equipment): no system colour of their own
-    multi_system: crate::det::HashSet<i64>,
+    multi_system: HashMap<i64, Vec<i64>>,
+    /// Flexible ducts and pipes: the points of their axis, how they are drawn (`m_pattern`).
+    flex_lines: HashMap<i64, (Vec<V3>, i64)>,
     system_types: HashMap<i64, i64>,
+    /// system types' drop and rise symbols (ducts: one for both, `m_RiseDropSettings`; pipes
+    /// drawn with two lines: `m_TwoLineDropType`, `m_TwoLineRiseType`)
+    rise_drops: HashMap<i64, [i64; 2]>,
     system_colors: HashMap<i64, [u8; 3]>,
+    /// MEP system type -> its material.
+    system_mats: HashMap<i64, i64>,
     /// system type -> the line weight (pen) and pattern its graphics set, when set
     system_lines: HashMap<i64, (Option<i64>, Option<i64>)>,
     /// element -> the elements its connectors are joined to
@@ -1261,6 +1430,8 @@ pub struct Sheets {
     tables: HashMap<i64, Table>,
     /// view id → crop
     crops: HashMap<i64, Crop>,
+    /// a view whose crop was sketched -> its outline (model feet)
+    crop_shapes: HashMap<i64, Vec<Vec<[V3; 2]>>>,
     views: HashMap<i64, ViewInfo>,
     /// image symbol id → (holder id, width, height feet)
     image_syms: HashMap<i64, (i64, f64, f64)>,
@@ -1342,6 +1513,8 @@ pub struct Sheets {
     /// a view's mark (section, callout) -> the view it marks
     mark_views: HashMap<i64, i64>,
     sheet_numbers: std::sync::Mutex<HashMap<i64, String>>,
+    /// The keynotes' keys of the sheet a view is on, in the order it numbers them (by view)
+    view_keys: std::sync::Mutex<HashMap<i64, Vec<String>>>,
     /// Images decoded once (a title block logo repeats on every sheet).
     decoded: std::sync::Mutex<HashMap<i64, Option<std::sync::Arc<Rgba>>>>,
 }
@@ -1431,6 +1604,11 @@ impl Sheets {
         }
         // MEP systems: the element's system, the system's type, the type's colour
         if s.isa(t, "RbsSystemType") {
+            if let Some(v) = r.int("m_RiseDropSettings") {
+                self.rise_drops.insert(tr.id, [v; 2]);
+            } else if let (Some(d), Some(u)) = (r.int("m_TwoLineDropType"), r.int("m_TwoLineRiseType")) {
+                self.rise_drops.insert(tr.id, [d, u]);
+            }
             if let Some(G::S(a)) = r.get("m_abbreviation") {
                 self.system_abbr.insert(tr.id, a.clone());
             }
@@ -1441,6 +1619,9 @@ impl Sheets {
                 let pattern = gs.and_then(|g| g.ptr("m_oProjLinePattern")).and_then(|i| tr.objs.get(i)).and_then(|p| p.int("m_linePatternId")).filter(|id| *id != 0 && *id != -1);
                 if pen.is_some() || pattern.is_some() {
                     self.system_lines.insert(tr.id, (pen, pattern));
+                }
+                if let Some(m) = o.ptr("m_oGMaterialOverrider").and_then(|i| tr.objs.get(i)).and_then(|m| m.int("m_materialId")).filter(|m| *m > 0) {
+                    self.system_mats.insert(tr.id, m);
                 }
                 if let Some(c) = c {
                     self.system_colors.insert(tr.id, [(c & 255) as u8, ((c >> 8) & 255) as u8, ((c >> 16) & 255) as u8]);
@@ -1458,7 +1639,7 @@ impl Sheets {
             let systems: std::collections::BTreeSet<i64> = tr.objs.iter().filter_map(|o| o.int("m_systemId").or_else(|| o.int("m_idSystem")).filter(|v| *v > 0)).collect();
             // an equipment joined to several systems takes the colour of none (nor passes one on)
             if systems.len() > 1 {
-                self.multi_system.insert(tr.id);
+                self.multi_system.insert(tr.id, systems.into_iter().collect());
             } else if let Some(&sys) = systems.first() {
                 self.elem_systems.insert(tr.id, sys);
             }
@@ -1480,6 +1661,9 @@ impl Sheets {
         if s.isa(t, "RbsCurve") {
             self.curve_strs.insert(tr.id, strings(tr));
             if let Some(c) = r.ptr("m_pCurveDriver").and_then(|i| tr.objs.get(i)).and_then(|d| d.ptr("m_pCrv")).and_then(|i| tr.objs.get(i)) {
+                if s.name(c.tag) == "GHermiteSpline" {
+                    self.flex_lines.insert(tr.id, (crate::rvt_shape::hermite_points(c), r.int("m_pattern").unwrap_or(0)));
+                }
                 if let (Some(o), Some(d)) = (v3(c.fs("m_origin")), v3(c.fs("m_dirVec"))) {
                     self.mep_dirs.insert(tr.id, d);
                     if let Some([t0, t1, ..]) = c.fs("m_endParams") {
@@ -1514,7 +1698,7 @@ impl Sheets {
                 let outer = tr.objs.iter().find_map(|o| num(o, "m_dOuterDiameter")).filter(|v| *v > 0.0);
                 self.mep_widths.insert(tr.id, outer.unwrap_or(d));
             }
-            // its size as Revit wrote it ("1 300x700", "Ø355", "DN25": its design properties'
+            // its size as Revit wrote it ("1 000x500", "Ø100", "DN20": its design properties'
             // calculated size), else from its width and height (mm)
             let stored = r.ptr("m_pDesignPropManager").and_then(|i| tr.objs.get(i)).and_then(|m| match m.get("m_sCalculatedSize") {
                 Some(G::S(v)) if !v.trim().is_empty() => Some(v.clone()),
@@ -1714,25 +1898,25 @@ impl Sheets {
                 self.callout_tags.insert(tr.id, (num(r, "m_cornerRadius").unwrap_or(0.0), r.int("m_familyTagId").unwrap_or(-1)));
             }
             _ if cls == "Viewer" || s.isa(t, "Viewer") => {
+                let shape: Vec<Vec<[V3; 2]>> = r
+                    .ptrs("m_nonRectangularCropAreaCurvesLoops")
+                    .iter()
+                    .filter_map(|&i| tr.objs.get(i))
+                    .map(|lp| {
+                        lp.ptrs("m_curves")
+                            .iter()
+                            .filter_map(|&j| tr.objs.get(j))
+                            .filter_map(|g| {
+                                let (o, d, e) = (v3(g.fs("m_origin"))?, v3(g.fs("m_dirVec"))?, g.fs("m_endParams")?);
+                                (e.len() >= 2).then(|| [std::array::from_fn(|k| o[k] + d[k] * e[0]), std::array::from_fn(|k| o[k] + d[k] * e[1])])
+                            })
+                            .collect::<Vec<[V3; 2]>>()
+                    })
+                    .filter(|l| !l.is_empty())
+                    .collect();
                 // a section or a callout: its mark in other views
                 if cls == "Section" || s.isa(t, "SectionGraphics") {
                     if let (Some(crop), Some(target)) = (r.obj("m_boundedSpace").and_then(bounded), r.int("m_dbViewId")) {
-                        let shape: Vec<Vec<[V3; 2]>> = r
-                            .ptrs("m_nonRectangularCropAreaCurvesLoops")
-                            .iter()
-                            .filter_map(|&i| tr.objs.get(i))
-                            .map(|lp| {
-                                lp.ptrs("m_curves")
-                                    .iter()
-                                    .filter_map(|&j| tr.objs.get(j))
-                                    .filter_map(|g| {
-                                        let (o, d, e) = (v3(g.fs("m_origin"))?, v3(g.fs("m_dirVec"))?, g.fs("m_endParams")?);
-                                        (e.len() >= 2).then(|| [std::array::from_fn(|k| o[k] + d[k] * e[0]), std::array::from_fn(|k| o[k] + d[k] * e[1])])
-                                    })
-                                    .collect::<Vec<[V3; 2]>>()
-                            })
-                            .filter(|l| !l.is_empty())
-                            .collect();
                         let front = r.fs("m_frontCut").filter(|f| f.len() >= 6).map(|f| ([f[0], f[1], f[2]], [f[3], f[4], f[5]]));
                         let heads = r
                             .list("m_viewDataMapForCallout")
@@ -1752,7 +1936,7 @@ impl Sheets {
                             reference: r.int("m_bIsViewerReference").unwrap_or(0) != 0,
                             coarser: num(r, "m_coarserScale").unwrap_or(0.0),
                             crop,
-                            shape,
+                            shape: shape.clone(),
                             front,
                             heads,
                             method: r.int("m_sectionCreationMethod").unwrap_or(0),
@@ -1779,9 +1963,12 @@ impl Sheets {
                     c.annot = offsets;
                 }
                 if std::env::var("CROP_DEBUG").is_ok_and(|v| v == "all" || v == view.to_string()) {
-                    eprintln!("CROP view {view} from {} {} orig {:?} off {:?} active {:?} annotation crop {:?} offsets {:?}", tr.id, cls, c.orig, c.off, c.active, r.int("m_bAnnotationCropActive"), offsets);
+                    eprintln!("CROP view {view} shape {} from {} {} orig {:?} off {:?} active {:?} annotation crop {:?} offsets {:?}", shape.len(), tr.id, cls, c.orig, c.off, c.active, r.int("m_bAnnotationCropActive"), offsets);
                 }
                 self.crops.insert(view, c);
+                if !shape.is_empty() {
+                    self.crop_shapes.insert(view, shape);
+                }
             }
             "VolumeOfInterest" => {
                 if let Some(c) = r.obj("m_boundedSpace").and_then(bounded) {
@@ -1883,8 +2070,8 @@ impl Sheets {
                 let Some(lp) = r.ptrs("m_bndyCurvesLoops").first().and_then(|&i| tr.objs.get(i)) else { return };
                 let pts: Vec<P2> = lp.ptrs("m_curves").iter().filter_map(|&i| tr.objs.get(i)).flat_map(|c| curve_points(c, s)).map(|p| [p[0], p[1]]).collect();
                 if pts.len() >= 3 {
-                    // (an unlimited top, stored as 1e9: everything above shows, AC-255's ducts
-                    // over the roof)
+                    // (an unlimited top, stored as 1e9: everything above shows, such as
+                    // ducts over a roof)
                     let top = match num(r, "m_topClipPlaneElev") {
                         Some(t) if t >= 1e8 => UNLIMITED,
                         t => t.filter(|v| v.abs() < 1e8).unwrap_or(cut).max(cut),
@@ -1906,6 +2093,9 @@ impl Sheets {
             "LevelAttributes" | "ReferenceViewerAttributes" => {
                 if let Some(h) = r.int("m_familyTagId") {
                     self.level_heads.insert(tr.id, h);
+                }
+                if let Some(c) = r.obj("m_lineAndTextAttr").and_then(|a| a.int("m_categoryId")) {
+                    self.grid_lines.insert(tr.id, c);
                 }
             }
             "ReferenceViewer" if r.int("m_famId").unwrap_or(-1) == -1 => {
@@ -2030,6 +2220,7 @@ impl Sheets {
                         name: text_of(r, "m_viewName").unwrap_or_default(),
                         title: text_of(r, "m_viewDescription").unwrap_or_default(),
                         detail: int_param(tr, VIEW_DETAIL_LEVEL).unwrap_or(0),
+                        clear_cats: tr.objs.iter().flat_map(|o| o.list("m_surfacesTransparency").iter()).filter_map(|e| e.int("first").filter(|_| e.int("second").unwrap_or(0) > 0)).collect(),
                         cat_detail: tr.objs.iter().flat_map(|o| o.list("m_detailLevels").iter()).filter_map(|e| Some((e.int("first")?, e.int("second").filter(|l| (1..=3).contains(l))?))).collect(),
                         class: cls.to_string(),
                         // (stored as paper / model, 0.02 at 1:50; read as 1:50 when above one)
@@ -2062,6 +2253,12 @@ impl Sheets {
                         },
                         hidden: ids_of(tr, s, "HiddenElementsViewSettings", "m_hiddenElements"),
                         hidden_cats: ids_of(tr, s, "IckyExcludedCategoriesSetPtrWrapper", "m_categoryIds"),
+                        mep: int_param(tr, P_DISCIPLINE).is_some_and(|d| [4, 8, 16].contains(&d)),
+                        surfaces: display(tr, s, "m_model", "m_surfaces").unwrap_or(0),
+                        edges: display(tr, s, "m_model", "m_edges").unwrap_or(1) != 0,
+                        sun: display(tr, s, "m_lights", "m_sunlightIntensity").unwrap_or(30),
+                        shadows: display(tr, s, "m_shadows", "m_castShadows") == Some(1),
+                        halftone_cats: ids_of(tr, s, "GraphicOverrides", "m_halftones"),
                         ws_set: workset_settings(tr, s),
                         hidden_ws: Default::default(),
                     },
@@ -2084,8 +2281,7 @@ impl Sheets {
                     // its appearance
                     if let Some(d) = tr.objs.iter().find(|o| o.get("m_showGridLines").is_some()) {
                         let on = |k: &str, def: bool| d.int(k).map_or(def, |v| v != 0);
-                        t.grid = on("m_showGridLines", true);
-                        t.outline = on("m_showOutline", true);
+                        t.set_lines(d);
                         t.headers = on("m_showHeaders", true);
                         t.spacer = on("m_showInitialSpacer", false);
                         // a keynote legend (`OST_KeynoteTags`), of the sheet it is on or not
@@ -2134,7 +2330,7 @@ impl Sheets {
                 })
                 .collect();
             for (face, c) in &faces {
-                // (one shared by two areas is not filled: AC-293's ZF13-2 and ZF13-3, redundant)
+                // (one shared by two areas is not filled: redundant areas)
                 let low = |f: &[[P2; 2]]| f.iter().map(|e| e[0]).fold([f64::MAX; 2], |a, q| if (q[1], q[0]) < (a[1], a[0]) { q } else { a });
                 if faces.iter().filter(|f| f.0.len() == face.len() && low(&f.0) == low(face)).count() > 1 || *c == [255; 3] {
                     continue;
@@ -2149,7 +2345,7 @@ impl Sheets {
 
     /// The colour fill legends placed in view `id`: its colour scheme's title, then a swatch and
     /// the value of each of the scheme's values the rooms, areas or spaces on the view's level
-    /// have, in the scheme's order ("Aucune couleur définie" when none has one, FP-282). `mp`
+    /// have, in the scheme's order ("Aucune couleur définie" when none has one). `mp`
     /// maps model feet to paper feet.
     fn put_color_legends(&self, out: &mut Sheet2d, id: i64, view: &ViewInfo, mp: &Trf) {
         let m = |x: f64| (x * FEET) as f32;
@@ -2183,7 +2379,7 @@ impl Sheets {
                 out.texts.push(Text2d { pos: [x, y], dir: [1.0, 0.0], height: m(size), halign: 0, valign: 2, text: s, bold, font, ..Default::default() });
             };
             // (its origin: the first swatch's top left corner, the title above it)
-            // shortcut: offsets measured on AC-293's print (mm: the title's baseline above the
+            // shortcut: offsets measured on one print (mm: the title's baseline above the
             // first swatch, row pitch, swatch to its text), not derived from the type's sizes;
             // revisit if another legend type shows up
             let mut y = y0;
@@ -2230,29 +2426,36 @@ impl Sheets {
         Some((img, w, hh))
     }
 
-    /// Schedule views drawn as their stored table (title, headers, typed-in cells; the rows
-    /// Revit computes from the elements are not stored), with a margin around it.
-    pub fn schedules(&self, ids: &[i64]) -> Vec<Sheet2d> {
-        let mut out = Vec::new();
-        for &id in ids {
-            let Some(tb) = self.tables.get(&id).filter(|t| !t.sections.is_empty()) else { continue };
-            let name = self.views.get(&id).map(|v| v.name.clone()).unwrap_or_default();
-            let mut sh = Sheet2d { id, ..Default::default() };
-            // its box: what the table covers (drawn without lines when it shows no grid), and
-            // its lines
-            let b = self.draw_table(&mut sh, &Table { name, ..tb.clone() }, [0.0, 0.0, 0.0], &[]);
-            let mut e = b.map_or([f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY], |b| b.map(|x| (x * FEET) as f32));
-            for q in sh.lines.iter().flatten() {
-                e = [e[0].min(q[0]), e[1].min(q[1]), e[2].max(q[0]), e[3].max(q[1])];
-            }
-            if !e[0].is_finite() {
-                continue;
-            }
-            let m = ((e[2] - e[0]).max(e[3] - e[1]) * 0.04).max(0.005);
-            sh.extent = [e[0] - m, e[1] - m, e[2] + m, e[3] + m];
-            out.push(sh);
+    /// Whether view `id` is a schedule this can draw.
+    pub fn has_schedule(&self, id: i64) -> bool {
+        self.tables.get(&id).is_some_and(|t| !t.sections.is_empty())
+    }
+
+    /// Schedule view `id` drawn as Revit opens it: its title, its headings, its typed-in cells
+    /// and the rows computed from what it lists, with a margin around.
+    pub fn schedule(&self, id: i64) -> Option<Sheet2d> {
+        let tb = self.tables.get(&id).filter(|t| !t.sections.is_empty())?;
+        let name = self.views.get(&id).map(|v| v.name.clone()).unwrap_or_default();
+        let mut sh = Sheet2d { id, ..Default::default() };
+        // its box: what the table covers (drawn without lines when it shows no grid), and
+        // its lines
+        // (rows this cannot compute are left out: those stored are of the last time it was shown)
+        let tb = match tb.spec.as_ref().filter(|_| tb.keynotes.is_none()) {
+            Some(spec) => self.regen(id, tb).map_or_else(|| self.with_rows(tb, spec, Vec::new()), |f| Some(f.0)),
+            None => None,
         }
-        out
+        .unwrap_or_else(|| tb.clone());
+        let b = self.draw_table(&mut sh, &Table { name, ..tb }, [0.0, 0.0, 0.0], &[]);
+        let mut e = b.map_or([f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY], |b| b.map(|x| (x * FEET) as f32));
+        for q in sh.strokes.iter().flat_map(|s| &s.pts) {
+            e = [e[0].min(q[0]), e[1].min(q[1]), e[2].max(q[0]), e[3].max(q[1])];
+        }
+        if !e[0].is_finite() {
+            return None;
+        }
+        let m = ((e[2] - e[0]).max(e[3] - e[1]) * 0.04).max(0.005);
+        sh.extent = [e[0] - m, e[1] - m, e[2] + m, e[3] + m];
+        Some(sh)
     }
 
     /// The views that show levels of their own (sections, elevations).
@@ -2362,13 +2565,13 @@ impl Sheets {
     /// Drafting views and legends drawn alone: their lines, symbols and texts, at the view's
     /// scale, with a margin around them.
     pub fn drawings(&self, ids: &[i64]) -> Vec<Sheet2d> {
-        self.drawings_with(ids, &Edges { items: Vec::new() })
+        self.drawings_with(ids, &Edges { items: Vec::new(), insulation: HashMap::default() })
     }
 
     /// Views drawn alone, as Revit shows them (a plan, a section: the model elements they see
     /// by their `edges`, their annotations, datums), at the view's scale, with a margin around
     /// them.
-    pub(crate) fn drawings_with(&self, ids: &[i64], edges: &Edges<'_>) -> Vec<Sheet2d> {
+    pub(crate) fn drawings_with(&self, ids: &[i64], edges: &Edges) -> Vec<Sheet2d> {
         // several views at once (each drawn alone), kept in the order given
         let next = std::sync::atomic::AtomicUsize::new(0);
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 16).min(ids.len().max(1));
@@ -2378,7 +2581,7 @@ impl Sheets {
                 loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(&id) = ids.get(i) else { break };
-                    if let Some(sh) = self.drawing(id, edges) {
+                    if let Some(sh) = debug_only(id).then(|| self.drawing(id, edges)).flatten() {
                         got.push((i, sh));
                     }
                 }
@@ -2395,7 +2598,7 @@ impl Sheets {
     }
 
     /// View `id` drawn alone (see `drawings_with`).
-    fn drawing(&self, id: i64, edges: &Edges<'_>) -> Option<Sheet2d> {
+    fn drawing(&self, id: i64, edges: &Edges) -> Option<Sheet2d> {
         {
             let view = self.views.get(&id)?;
             let vp = Vp { owner: -1, offset: [0.0; 3], label: [0.0; 3], label_len: 0.0, scale: view.scale, view: id, attr: -1, number: String::new() };
@@ -2407,6 +2610,8 @@ impl Sheets {
             }
             let mut sh = Sheet2d { id, ..Default::default() };
             self.draw_view(&mut sh, view, &vp, edges)?;
+            // its keynotes as the sheet it is on numbers them (on no sheet: without a number)
+            number_keys(&mut sh, self.view_keys.lock().unwrap_or_else(|e| e.into_inner()).get(&id).map_or(&[][..], |k| k));
             let mut e = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
             let line = sh.lines.iter().flatten().chain(sh.strokes.iter().flat_map(|s| s.pts.iter())).chain(sh.fine.iter().flatten());
             for q in line.chain(sh.fills.iter().flat_map(|f| f.tris.iter().flatten())).chain(sh.texts.iter().map(|t| &t.pos)) {
@@ -2421,26 +2626,8 @@ impl Sheets {
         }
     }
 
-    /// The sheets' drawings. `model`: what the placed views show, element id → (box min,
-    /// max, metres; rebuilt mesh if any).
-    pub fn finish(&self, sheet_ids: &[(i64, String, String)], model: &[(i64, i64, [f64; 3], [f64; 3], Option<&Mesh>)]) -> Vec<Sheet2d> {
-        self.finish_with(sheet_ids, model, &|_| {})
-    }
-
-    /// Same, telling `progress` the fraction of the sheets drawn.
-    pub fn finish_with(&self, sheet_ids: &[(i64, String, String)], model: &[(i64, i64, [f64; 3], [f64; 3], Option<&Mesh>)], progress: &dyn Fn(f32)) -> Vec<Sheet2d> {
-        // model edges only when a sheet shows a model view
-        let need = self.viewports.iter().any(|v| v.scale > 1e-6 && v.scale < 0.99 && self.views.get(&v.view).is_some_and(|w| w.class != "DBViewSchedule"));
-        let te = std::time::Instant::now();
-        let edges = Edges::new(if need { model } else { &[] });
-        if std::env::var_os("RVT_TIMES").is_some() {
-            eprintln!("  edges of {} elements: {:.1}s", edges.items.len(), te.elapsed().as_secs_f64());
-        }
-        self.finish_edges(sheet_ids, &edges, progress)
-    }
-
     /// The sheets' drawings, the model views they show seeing the model by its `edges`.
-    pub(crate) fn finish_edges(&self, sheet_ids: &[(i64, String, String)], edges: &Edges<'_>, progress: &dyn Fn(f32)) -> Vec<Sheet2d> {
+    pub(crate) fn finish_edges(&self, sheet_ids: &[(i64, String, String)], edges: &Edges, progress: &dyn Fn(f32)) -> Vec<Sheet2d> {
         *self.sheet_numbers.lock().unwrap_or_else(|e| e.into_inner()) = sheet_ids.iter().map(|(id, n, _)| (*id, n.clone())).collect();
         // several sheets at once, kept in their order; the progress told by this thread
         let n = sheet_ids.len().max(1) as f32;
@@ -2450,7 +2637,9 @@ impl Sheets {
             loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some((id, number, name)) = sheet_ids.get(i) else { break };
-                got.push((i, self.sheet(*id, number, name, edges)));
+                if debug_only(*id) {
+                    got.push((i, self.sheet(*id, number, name, edges)));
+                }
                 report(done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as f32 / n);
             }
             got
@@ -2465,7 +2654,7 @@ impl Sheets {
             all
         });
         all.sort_by_key(|x| x.0);
-        all.into_iter().map(|x| x.1).filter(|s| !s.lines.is_empty() || !s.texts.is_empty() || !s.images.is_empty() || !s.views.is_empty()).collect()
+        all.into_iter().map(|x| x.1).filter(|s| !s.lines.is_empty() || !s.strokes.is_empty() || !s.texts.is_empty() || !s.images.is_empty() || !s.views.is_empty()).collect()
     }
 
     /// A plan's view range as absolute elevations (feet): what it keeps, from the bottom of
@@ -2587,7 +2776,7 @@ impl Sheets {
     fn hides(&self, view: &ViewInfo, elem: i64, cat: i64) -> bool {
         // a dependent view shows what its primary view shows (its categories, its worksets),
         // less the elements hidden in it, its own (`m_hiddenElements` are per view: a riser
-        // hidden in a primary view shows in its dependent view, AC-225)
+        // hidden in a primary view shows in its dependent view)
         let base = self.views.get(&view.primary).filter(|_| view.primary > 0).unwrap_or(view);
         [view, base].iter().any(|v| v.hidden_cats.contains(&cat) || (elem != 0 && self.elem_ws.get(&elem).is_some_and(|w| v.hidden_ws.contains(w))))
             || (elem != 0 && (view.hidden.contains(&elem) || self.filter_look(view, elem, cat).hidden))
@@ -2603,8 +2792,9 @@ impl Sheets {
                 line: e.line.or(filter.line),
                 pen: e.pen.or(filter.pen),
                 pattern: e.pattern.or(filter.pattern),
-                fill: e.fill.filter(|f| f.0 > 0).or(filter.fill),
+                fill: e.fill.filter(|f| f.0 != -1).or(filter.fill),
                 halftone: e.halftone || filter.halftone,
+                clear: e.clear || filter.clear,
             },
             None => filter,
         }
@@ -2613,8 +2803,7 @@ impl Sheets {
     /// An element's own graphics in a view, for its annotations and symbols.
     fn line_over(&self, view: &ViewInfo, elem: i64) -> Option<crate::rvt_annot::LineOver> {
         let e = view.elem_looks.get(&elem).or_else(|| self.views.get(&view.primary).filter(|_| view.primary > 0).and_then(|p| p.elem_looks.get(&elem)))?;
-        let tone = |c: [u8; 3]| if e.halftone { halftone(c) } else { c };
-        Some(crate::rvt_annot::LineOver { color: e.line.map(tone).or(e.halftone.then_some([128, 128, 128])), pen: e.pen, pattern: e.pattern, fill: e.fill.map(|f| tone(f.1)) })
+        Some(crate::rvt_annot::LineOver { color: e.line, pen: e.pen, pattern: e.pattern, fill: e.fill.map(|f| f.1), halftone: e.halftone })
     }
 
     /// The graphics a view's filters give an element: the first matching filter in the
@@ -2626,8 +2815,8 @@ impl Sheets {
             Some(t) => &t.filters,
             None => &base.filters,
         };
-        let mut look = Look::default();
-        if std::env::var("RVT_LOOK_DEBUG").is_ok_and(|v| v == elem.to_string()) {
+        let mut look = Look { halftone: base.halftone_cats.contains(&cat), clear: base.clear_cats.contains(&cat), ..Look::default() };
+        if switch("RVT_LOOK_DEBUG").is_some_and(|v| v == elem.to_string()) {
             eprintln!("LOOK {elem} view {} filters {uses:?}", view.name);
             for u in uses {
                 if let Some(f) = self.filters.get(&u.filter) {
@@ -2646,6 +2835,7 @@ impl Sheets {
             look.pattern = look.pattern.or(u.pattern);
             look.fill = look.fill.or(u.fill);
             look.halftone |= u.halftone;
+            look.clear |= u.clear;
         }
         look
     }
@@ -2739,7 +2929,7 @@ impl Sheets {
                     return Some(c);
                 }
             }
-            ring = ring.iter().filter(|e| !self.multi_system.contains(e)).flat_map(|e| self.elem_links.get(e).into_iter().flatten()).copied().filter(|e| seen.insert(*e)).collect();
+            ring = ring.iter().filter(|e| !self.multi_system.contains_key(e)).flat_map(|e| self.elem_links.get(e).into_iter().flatten()).copied().filter(|e| seen.insert(*e)).collect();
             if ring.is_empty() {
                 break;
             }
@@ -2747,8 +2937,33 @@ impl Sheets {
         None
     }
 
+    /// The colour and opacity of triangle `t` of an element's mesh: its solid's own material,
+    /// else (a solid "by category") its MEP system type's, its subcategory's, its category's.
+    pub(crate) fn face_material(&self, elem: i64, category: i64, m: &Mesh, t: usize) -> Option<crate::rvt_shape::Paint> {
+        m.color_of(t)
+            .or_else(|| self.ann.material(*self.system_mats.get(&self.system_type_of(elem).filter(|_| SYSTEM_COLORED.contains(&category))?)?))
+            .or_else(|| m.cats.partition_point(|c| c.0 as usize <= t).checked_sub(1).map(|i| m.cats[i].1).filter(|c| *c != -1).and_then(|c| self.ann.category_material(c)))
+            .or_else(|| self.ann.category_material(category))
+    }
+
+    /// The colour and opacity of a material.
+    pub(crate) fn material(&self, id: i64) -> Option<crate::rvt_shape::Paint> {
+        self.ann.material(id)
+    }
+
     fn own_system_color(&self, elem: i64) -> Option<[u8; 3]> {
-        self.system_colors.get(self.system_types.get(self.elem_systems.get(&elem)?)?).copied()
+        self.system_colors.get(&self.system_type_of(elem)?).copied()
+    }
+
+    /// The system type of an element's own system, or of all of its systems.
+    fn system_type_of(&self, elem: i64) -> Option<i64> {
+        let ty = |s: &i64| self.system_types.get(s).copied();
+        if let Some(s) = self.elem_systems.get(&elem) {
+            return ty(s);
+        }
+        let mut all = self.multi_system.get(&elem)?.iter().map(ty);
+        let first = all.next()??;
+        all.all(|t| t == Some(first)).then_some(first)
     }
 
     /// The line weight (pen) and pattern an element's MEP system type sets (its own system,
@@ -2758,11 +2973,11 @@ impl Sheets {
         let mut ring = vec![elem];
         for _ in 0..6 {
             for e in &ring {
-                if let Some(ty) = self.elem_systems.get(e).and_then(|s| self.system_types.get(s)) {
-                    return self.system_lines.get(ty).copied().unwrap_or((None, None));
+                if let Some(ty) = self.system_type_of(*e) {
+                    return self.system_lines.get(&ty).copied().unwrap_or((None, None));
                 }
             }
-            ring = ring.iter().filter(|e| !self.multi_system.contains(e)).flat_map(|e| self.elem_links.get(e).into_iter().flatten()).copied().filter(|e| seen.insert(*e)).collect();
+            ring = ring.iter().filter(|e| !self.multi_system.contains_key(e)).flat_map(|e| self.elem_links.get(e).into_iter().flatten()).copied().filter(|e| seen.insert(*e)).collect();
             if ring.is_empty() {
                 break;
             }
@@ -2790,7 +3005,7 @@ impl Sheets {
     fn family_drawing_in(&self, sy: &Sym, ints: Option<&HashMap<i64, i64>>, depth: usize) -> Option<std::sync::Arc<crate::rvt_annot::Drawn>> {
         let root = *self.fam_roots.get(&sy.family)?;
         let vals: HashMap<i64, bool> = sy.ints.iter().chain(ints.into_iter().flatten()).filter_map(|(p, v)| Some((self.ann.doc_param(root, *p)?, *v != 0))).collect();
-        if std::env::var("FAMDRAW_DEBUG").is_ok_and(|v| v == sy.id.to_string()) {
+        if switch("FAMDRAW_DEBUG").is_some_and(|v| v == sy.id.to_string()) {
             let cat = self.fam_cats.get(&sy.family).copied();
             eprintln!("FAMDRAW {} family {} cat {cat:?} style {:?} section line {:?} pens {:?}", sy.id, sy.family, cat.and_then(|c| self.ann.category_style(c)), self.ann.category_style(-2000201), (1..=8).map(|n| (self.ann.pen(n) * 304.8 * 100.0).round() / 100.0).collect::<Vec<_>>());
             eprintln!("FAMDRAW {} root {root} type ints {:?} given {:?} -> vals {vals:?}", sy.id, sy.ints.iter().map(|(p, v)| (*p, *v, self.ann.doc_param(root, *p))).collect::<Vec<_>>(), ints.map(|m| m.iter().map(|(p, v)| (*p, *v, self.ann.doc_param(root, *p))).collect::<Vec<_>>()));
@@ -2815,6 +3030,19 @@ impl Sheets {
             [p[0] + along(0), p[1] + along(1)]
         };
         self.ann.draw_with(-root, &fit, 1.0, &vals, &|_| false, &mut d);
+        last_first(&mut d);
+        // a type (or an instance of its own size) without such lines: its drawing's sides
+        // moved to the type's extents, where the family's extents are those of its drawing (as
+        // for one of its types, of the document's sizes)
+        if let (true, Some(o), Some(b)) = (moves.is_empty(), sy.outline, extents(&d)) {
+            let o = unflipped(&o, &b);
+            if !same_box(&o, &b) && self.symbols.values().any(|t| t.family == sy.family && t.outline.is_some_and(|t| same_box(&t, &b))) {
+                let st = crate::rvt_shape::Stretch([vec![(b[0], o[0]), (b[2], o[2])], vec![(b[1], o[1]), (b[3], o[3])], Vec::new()]);
+                d = crate::rvt_annot::Drawn::default();
+                self.ann.draw_with(-root, &|p| [st.map(0, p[0]), st.map(1, p[1])], 1.0, &vals, &|_| false, &mut d);
+                last_first(&mut d);
+            }
+        }
         // else when its type moves its lines (its document holds them where its default
         // values put them): the type's own lines, as regenerated for it
         let own: Vec<Vec<V3>> = self.drawn_curves(sy).into_iter().cloned().collect();
@@ -2879,14 +3107,14 @@ impl Sheets {
         out
     }
 
-    /// The insulation of a duct or pipe: its thickness (feet) and category.
-    fn insulation_of(&self, host: i64) -> Option<(f64, i64)> {
+    /// The insulation of a duct, pipe or fitting: its thickness (feet), category and id.
+    pub(crate) fn insulation_of(&self, host: i64) -> Option<(f64, i64, i64)> {
         let by = self.insulated.get_or_init(|| {
-            let mut by: HashMap<i64, (f64, i64)> = HashMap::default();
+            let mut by: HashMap<i64, (f64, i64, i64)> = HashMap::default();
             for &(id, th, cat) in &self.insulations {
                 // joined to its duct or pipe by a connector
-                for h in self.elem_links.get(&id).into_iter().flatten().filter(|h| self.mep_lines.contains_key(h)) {
-                    by.insert(*h, (th, cat));
+                for h in self.elem_links.get(&id).into_iter().flatten().filter(|h| self.mep_lines.contains_key(h) || self.flex_lines.contains_key(h) || self.model_insts.contains_key(h)) {
+                    by.insert(*h, (th, cat, id));
                 }
             }
             by
@@ -2915,7 +3143,7 @@ impl Sheets {
         let name = |sym: &i64| self.sym_family.get(sym).or_else(|| self.symbols.get(sym).map(|s| &s.family)).and_then(|f| self.fam_names.get(f));
         let Some(fam) = name(sym) else { return true };
         let vals: HashMap<i64, bool> = self.sym_ints.get(hsym).into_iter().flatten().chain(hints.iter()).filter_map(|(p, v)| Some((self.ann.doc_param(root, *p)?, *v != 0))).collect();
-        if std::env::var("HOSTED_DEBUG").is_ok_and(|v| v == host.to_string()) {
+        if switch("HOSTED_DEBUG").is_some_and(|v| v == host.to_string()) {
             eprintln!("HOSTED {id} in {host} ({}): type {sym} family {fam:?}", view.name);
             for (ix, (_, nsym, _)) in self.nested(root).filter(|(_, (_, nsym, _))| name(nsym) == Some(fam)) {
                 eprintln!("   placed {ix} type {nsym} shows {:?} detail {:?}", self.inst_vis.get(ix).map(|v| v.shows(&vals)), self.inst_vis.get(ix).map(|v| v.at_detail(detail)));
@@ -2970,7 +3198,7 @@ impl Sheets {
 
     /// The parameter values of family `ix` nested in the family of `host` (type `sy`, family
     /// document `root`, its instance's values `g`): its own, those its host sets taken from the
-    /// host (empty when the host has none: the schedule title's numbers, P-101).
+    /// host (empty when the host has none: a schedule title's numbers).
     fn nested_given(&self, ix: usize, root: i64, sy: &Sym, g: &Given) -> Given {
         let ty = Given { strs: sy.strs.clone(), ints: sy.ints.clone(), reals: sy.reals.clone() };
         self.nested_given_from(ix, root, &ty, g)
@@ -3006,9 +3234,9 @@ impl Sheets {
     /// The type of family `ix` nested in model family document `root` when its host (model
     /// instance `host`) sets it by a family type parameter: the type of the same family named
     /// as the host's value (`NestedFamSymRefElem`) names it, `default` its own family's type
-    /// (a sprinkler's GHOST symbol "SYMBOLE - ROUGE" where its family places "SYMBOLE - NOIR").
+    /// (a sprinkler's symbol of one colour where its family places that of another).
     fn driven_type(&self, ix: usize, default: i64, root: i64, host: i64) -> Option<i64> {
-        if std::env::var("DRIVEN_DEBUG").is_ok_and(|v| v == host.to_string()) {
+        if switch("DRIVEN_DEBUG").is_some_and(|v| v == host.to_string()) {
             let hsym = self.model_insts.get(&host).map(|m| m.0);
             eprintln!("DRIVEN host {host} type {hsym:?} nested {ix} default {default} drives {:?} host elems {:?} type elems {:?} doc params {:?} refs {:?}", self.inst_drives.get(ix), self.elem_params.get(&host), hsym.and_then(|s| self.elem_params.get(&s)), self.elem_params.get(&host).map(|m| m.keys().map(|p| (*p, self.ann.doc_param(root, *p))).collect::<Vec<_>>()), self.elem_params.get(&host).map(|m| m.values().map(|r| self.nested_refs.get(r)).collect::<Vec<_>>()));
         }
@@ -3027,7 +3255,7 @@ impl Sheets {
     fn nested_texts(&self, out: &mut Sheet2d, sy: &Sym, g: &Given, tf: &Trf, depth: usize) {
         let Some(&root) = self.fam_roots.get(&sy.family) else { return };
         let vals: HashMap<i64, bool> = sy.ints.iter().chain(&g.ints).filter_map(|(p, v)| Some((self.ann.doc_param(root, *p)?, *v != 0))).collect();
-        if std::env::var("NESTED_DEBUG").is_ok_and(|v| v == sy.id.to_string()) {
+        if switch("NESTED_DEBUG").is_some_and(|v| v == sy.id.to_string()) {
             eprintln!("NESTED in {} root {root} ints {:?} -> vals {vals:?}", sy.id, sy.ints.iter().chain(&g.ints).map(|(p, v)| (*p, *v, self.ann.doc_param(root, *p))).collect::<Vec<_>>());
             for (ix, (_, sym, _)) in self.nested(root) {
                 eprintln!("   nested {ix} type {sym} vis {:?} drives {:?}", self.inst_vis.get(ix), self.inst_drives.get(ix));
@@ -3042,7 +3270,7 @@ impl Sheets {
             let t2 = tf.after(ntf);
             // (a text the type keeps already written where it stands: the nested family's, as
             // Revit wrote it for this type; on its line, within its box whatever its alignment,
-            // a letter more: a scale bar's "2.5M" written 25 mm from its 23 mm label's origin)
+            // a letter more: a scale bar's end label written just past its label's box)
             let cached = |t: &RawText| {
                 let p = t2.apply(t.orig);
                 let b = t2.lin(t.base);
@@ -3058,8 +3286,8 @@ impl Sheets {
                 })
             };
             // (or written anywhere by the type, the same text the same size and alignment: the
-            // nested family moved where the type's sizes put it, a schedule title's numbers 315 mm
-            // along, P-101)
+            // nested family moved where the type's sizes put it, a schedule title's numbers
+            // further along)
             let written = |t: &RawText, text: &str| sy.texts.iter().any(|c| c.params.is_empty() && c.text == text && (c.height - t.height).abs() < 1e-9 && c.flags == t.flags);
             for t in ns.texts.iter().filter(|t| !cached(t) && !written(t, &t.text)) {
                 push_text(out, t, Some(&t2), trf_scale(&t2), t.text.clone(), self.look(t));
@@ -3069,7 +3297,7 @@ impl Sheets {
                     let v = self.label_value_of(&ng, ns, t, i)?;
                     (!v.is_empty()).then(|| (i, format!("{pre}{v}{suf}")))
                 }).collect();
-                if std::env::var("NESTED_DEBUG").is_ok_and(|v| v == sy.id.to_string()) {
+                if switch("NESTED_DEBUG").is_some_and(|v| v == sy.id.to_string()) {
                     eprintln!("   label {:?} -> {vals:?} (text params {:?}, given {:?})", t.params, t.params.iter().map(|p| self.ann.text_params.contains(&p.0)).collect::<Vec<_>>(), t.params.iter().map(|p| (ng.strs.get(&p.0), ng.ints.get(&p.0), ng.reals.get(&p.0))).collect::<Vec<_>>());
                 }
                 let text = t.join(&vals);
@@ -3133,6 +3361,11 @@ impl Sheets {
         }
     }
 
+    /// How MEP hidden lines are drawn, from `/Global/Latest`.
+    pub fn set_mep_hidden(&mut self, latest: &[u8], id_width: usize) {
+        self.mep_hidden = MepHidden::find(latest, id_width);
+    }
+
     /// Worksets of a workshared project: `partitions` (`/Global/PartitionTable`) and
     /// `elems` (`/Global/ElemTable`). Each view hides the worksets it sets hidden, and those
     /// hidden globally that it does not set.
@@ -3145,6 +3378,11 @@ impl Sheets {
         for v in self.views.values_mut() {
             v.hidden_ws = ws.iter().filter(|(g, _)| v.ws_set.get(*g).copied().unwrap_or_else(|| self.global_hidden_ws.contains(*g))).map(|(_, &id)| id).collect();
         }
+    }
+
+    /// The workset (its partition) of element `id`.
+    pub(crate) fn workset(&self, id: i64) -> Option<u32> {
+        self.elem_ws.get(&id).copied()
     }
 
     /// How the views look at the model: direction and up of each view, and what it keeps of
@@ -3198,7 +3436,7 @@ impl Sheets {
                 };
                 vclip = Some(sw_format::ViewClip { orig: f32s(c.orig.map(|x| x * FEET)), axes: c.ax.map(f32s), lo: c.lo.map(far), hi: c.hi.map(far) });
             }
-            out.push(ViewFrame { id, dir: f32s(dir), up: f32s(up), region, clip: vclip, hide: Vec::new() });
+            out.push(ViewFrame { id, dir: f32s(dir), up: f32s(up), region, clip: vclip, hide: Vec::new(), style: style_of(v.surfaces).map(|surfaces| sw_format::ViewStyle { surfaces, edges: v.edges || matches!(surfaces, sw_format::Surfaces::Wireframe | sw_format::Surfaces::HiddenLine) }) });
         }
         out.sort_by_key(|f| f.id);
         out
@@ -3210,14 +3448,14 @@ impl Sheets {
             -1007400 => return Some(name.to_string()),
             -1007401 => return Some(number.to_string()),
             -1007402 => return Some(scale.to_string()),
-            // its current revision: its latest by sequence, numbered as on the sheet (AC-XX1…4)
+            // its current revision: its latest by sequence, numbered as on the sheet)
             SHEET_CURRENT_REVISION => return self.sheet_revs.get(&sheet).and_then(|r| r.iter().max_by_key(|(rev, _)| self.revisions.get(rev).map_or(0, |x| x.0))).map(|(_, n)| n.clone()),
             _ => {}
         }
         v.and_then(|v| v.strs.get(&p)).or_else(|| self.project.get(&p)).cloned()
     }
 
-    fn sheet(&self, id: i64, number: &str, name: &str, edges: &Edges<'_>) -> Sheet2d {
+    fn sheet(&self, id: i64, number: &str, name: &str, edges: &Edges) -> Sheet2d {
         let mut out = Sheet2d { id, ..Default::default() };
         if std::env::var("SHEET_VIEWS").is_ok_and(|v| v == id.to_string()) {
             for vp in self.viewports.iter().filter(|v| v.owner == id) {
@@ -3252,13 +3490,13 @@ impl Sheets {
         for (k, (ix, (_, sym, tf))) in insts.into_iter().enumerate() {
             let Some(sy) = self.symbols.get(sym) else { continue };
             // (a copy of a family placed exactly over another, same type and values, printed
-            // once: AC-111's and AC-301's two key plans, one "N")
+            // once: a sheet's two key plans, one north mark)
             let here = (*sym, tf.apply([0.0; 3]), tf.lin([1.0, 0.0, 0.0]), self.inst_ints.get(ix));
             if placed.iter().any(|p| p.0 == here.0 && p.3 == here.3 && (0..3).all(|c| (p.1[c] - here.1[c]).abs() < 1e-6 && (p.2[c] - here.2[c]).abs() < 1e-9)) {
                 continue;
             }
             placed.push(here);
-            // (one hidden on the sheet, as a view hides an element: a schedule's title, P-101)
+            // (one hidden on the sheet, as a view hides an element: a schedule's title)
             if self.views.get(&id).zip(self.inst_ids.get(ix)).is_some_and(|(v, i)| v.hidden.contains(i)) {
                 continue;
             }
@@ -3295,7 +3533,7 @@ impl Sheets {
                 }),
                 None => {
                     for c in self.drawn_curves(sy) {
-                        out.lines.push(c.iter().map(|p| tf.apply(*p)).map(|q| pt([q[0], q[1]])).collect());
+                        out.strokes.push(Stroke2d { pts: c.iter().map(|p| tf.apply(*p)).map(|q| pt([q[0], q[1]])).collect(), width: m(self.ann.pen(1)), color: [0; 3] });
                     }
                 }
             }
@@ -3352,8 +3590,10 @@ impl Sheets {
                 eprintln!("TABLE sheet {id} schedule {sch} at {o:?} known {} view {:?} table {:?}", self.tables.contains_key(sch), self.views.get(sch).map(|v| (&v.name, &v.class)), self.tables.get(sch));
             }
             if let Some(tb) = self.tables.get(sch).filter(|t| t.keynotes.is_none()) {
-                let fresh = self.regen(tb);
-                self.draw_table(&mut out, fresh.as_ref().unwrap_or(tb), *o, &[]);
+                // (as many rows as stored, all known, else those stored)
+                let rows = |t: &Table| t.sections.iter().map(|s| s.2.len()).sum::<usize>();
+                let fresh = self.regen(*sch, tb).filter(|(t, known)| *known && rows(t) == rows(tb));
+                self.draw_table(&mut out, fresh.as_ref().map_or(tb, |f| &f.0), *o, &[]);
             }
         }
         // placed views
@@ -3394,7 +3634,7 @@ impl Sheets {
                 for t in &sy.texts {
                     push_text(&mut out, t, Some(&tf), 1.0, t.text.clone(), self.look(t));
                 }
-                // (a drafting view at full size too: "ECHELLE: 1 : 1", P-601/602/608)
+                // (a drafting view at full size too: its scale label reads "1 : 1")
                 let scale_text = if vp.scale > 1e-6 && vp.scale < 1.0 + 1e-6 { format!("1 : {}", (1.0 / vp.scale).round()) } else { String::new() };
                 for t in &sy.tags {
                     if std::env::var_os("SHEET_DEBUG").is_some() {
@@ -3426,7 +3666,7 @@ impl Sheets {
                 // (a viewport type without a title family shows none: only an unknown type
                 // gets this plain title)
                 let (l0, l1) = ([vp.label[0], vp.label[1]], [vp.label[0] + vp.label_len, vp.label[1]]);
-                out.lines.push(vec![pt(l0), pt(l1)]);
+                out.strokes.push(Stroke2d { pts: vec![pt(l0), pt(l1)], width: m(self.ann.pen(1)), color: [0; 3] });
                 let h = 0.012; // about 3.5 mm, the usual size of view titles
                 let head = if vp.number.is_empty() { view.name.clone() } else { format!("{}  {}", vp.number, view.name) };
                 out.texts.push(Text2d { pos: pt([l0[0], l0[1] + h * 0.4]), dir: [1.0, 0.0], height: m(h), halign: 0, valign: 2, text: head, bold: false, wrap: 0.0, color: [0; 3], ..Default::default() });
@@ -3441,11 +3681,13 @@ impl Sheets {
                 self.draw_table(&mut out, tb, *o, &[]);
             }
         }
-        number_keys(&mut out);
+        let keys = key_order(&out, false);
+        number_keys(&mut out, &keys);
+        self.view_keys.lock().unwrap_or_else(|e| e.into_inner()).extend(out.views.iter().map(|v| (v.view_id, keys.clone())));
         // extents: the title block, else everything drawn
         let ext = extent.map(|e| [m(e[0]), m(e[1]), m(e[2]), m(e[3])]).or_else(|| {
             let mut e: Option<[f64; 4]> = None;
-            for l in &out.lines {
+            for l in out.lines.iter().chain(out.strokes.iter().map(|s| &s.pts)) {
                 for p in l {
                     grow(&mut e, [p[0] as f64, p[1] as f64]);
                 }
@@ -3460,8 +3702,8 @@ impl Sheets {
             e.map(|e| [e[0] as f32, e[1] as f32, e[2] as f32, e[3] as f32])
         });
         out.extent = ext.unwrap_or([0.0, 0.0, 0.841, 0.594]);
-        // a print stops at the paper: what lies wholly past the title block is left out (AC-XX2's
-        // grid heads F2, G1 past its right edge where their view runs off the sheet)
+        // a print stops at the paper: what lies wholly past the title block is left out (grid
+        // heads past its right edge where their view runs off the sheet)
         if let Some(e) = extent.map(|e| [m(e[0]), m(e[1]), m(e[2]), m(e[3])]) {
             let off = |b: [f32; 4]| b[2] < e[0] || b[0] > e[2] || b[3] < e[1] || b[1] > e[3];
             out.texts.retain(|t| {
@@ -3511,86 +3753,64 @@ impl Sheets {
             .collect()
     }
 
-    /// Schedule `tb` with its body rows computed again from the elements it lists, as Revit does
-    /// when it prints it (the stored rows may be stale: AC-102's air flows missing, a size
-    /// written the other way round). Only for what this knows how to compute: model families
-    /// of its category, fields of their text, length or air flow parameters (or combined),
-    /// filters "equals" and plain sort fields; else none, and the stored rows are drawn.
-    fn regen(&self, tb: &Table) -> Option<Table> {
+    /// Schedule `tb` with the rows of its body computed again from what it lists, as Revit does
+    /// when it opens or prints it (the stored ones are those last shown, maybe stale), and
+    /// whether all their values are known. None when what it lists is not known.
+    fn regen(&self, view: i64, tb: &Table) -> Option<(Table, bool)> {
         let spec = tb.spec.as_ref()?;
-        if spec.sorts.iter().any(|s| s.2) || spec.filters.iter().any(|f| f.1 != 2 || f.2.is_none()) {
-            return None;
-        }
-        let field = |id: i64| spec.fields.iter().find(|f| f.0 == id);
-        // a parameter's text for element `e` (its own value, else its type's)
-        let value = |e: i64, sym: i64, p: i64, fmt: Option<(crate::rvt_annot::Fmt, bool)>| -> Option<String> {
-            let (strs, reals) = self.model_vals.get(&e).map(|(a, b)| (Some(a), Some(b))).unwrap_or((None, None));
-            if let Some(v) = strs.and_then(|m| m.get(&p)).or_else(|| self.ann.strs.get(&e).and_then(|m| m.get(&p))).or_else(|| self.ann.strs.get(&sym).and_then(|m| m.get(&p))) {
-                return Some(v.clone());
-            }
-            let v = *reals?.get(&p)?;
-            match self.ann.param_kind(p)? {
-                0 => Some(self.ann.length_as(v, fmt.map(|f| f.0))),
-                15 => self.ann.air_flow(v, fmt),
-                _ => None,
-            }
-        };
-        // a field's text for element `e`; none when it shows a parameter this cannot write
-        let text = |e: i64, sym: i64, f: &(i64, bool, Vec<(String, i64, String, String)>, Option<(crate::rvt_annot::Fmt, bool)>)| -> Option<String> {
-            let mut s = String::new();
-            for (k, (pre, p, suf, sep)) in f.2.iter().enumerate() {
-                let v = value(e, sym, *p, f.3);
-                if v.is_none() && f.2.len() == 1 && self.ann.param_kind(*p).is_some_and(|k| k != 0 && k != 15) {
-                    return None;
-                }
-                if let Some(v) = v.filter(|v| !v.is_empty()) {
-                    s += &format!("{pre}{v}{suf}");
-                    if k + 1 < f.2.len() {
-                        s += sep;
-                    }
-                }
-            }
-            Some(s)
-        };
-        let mut rows: Vec<(i64, Vec<String>, Vec<String>)> = Vec::new();
-        for (e, (sym, _, _)) in &self.model_insts {
-            if self.sym_family.get(sym).and_then(|f| self.fam_cats.get(f)) != Some(&spec.category) {
-                continue;
-            }
-            let ok = spec.filters.iter().all(|(fid, _, want)| field(*fid).and_then(|f| text(*e, *sym, f)).as_deref() == want.as_deref());
-            if !ok {
-                continue;
-            }
-            let shown: Option<Vec<String>> = spec.fields.iter().filter(|f| !f.1).map(|f| text(*e, *sym, f)).collect();
-            let keys: Option<Vec<String>> = spec.sorts.iter().map(|s| field(s.0).and_then(|f| text(*e, *sym, f))).collect();
-            rows.push((*e, keys?, shown?));
-        }
-        rows.sort_by(|a, b| {
-            for (k, s) in spec.sorts.iter().enumerate() {
-                let o = a.1[k].cmp(&b.1[k]);
-                let o = if s.1 { o.reverse() } else { o };
-                if o != std::cmp::Ordering::Equal {
-                    return o;
-                }
-            }
-            a.0.cmp(&b.0)
-        });
-        // the body: its stored headers (row 0) and grand total kept, as many rows between
+        let (rows, known) = spec.rows(view, &self.params, &self.ann)?;
+        Some((self.with_rows(tb, spec, rows)?, known))
+    }
+
+    /// Schedule `tb` with `rows` under its headings.
+    fn with_rows(&self, tb: &Table, spec: &Spec, rows: Vec<Vec<String>>) -> Option<Table> {
         let mut t = tb.clone();
-        let sec = t.sections.iter_mut().find(|s| !s.0)?;
-        let total = sec.3.iter().find(|c| c.2.contains(':') && c.1 == 0 && c.0 > 0).map(|c| c.0);
-        let stored = total.unwrap_or(sec.2.len()).saturating_sub(1);
-        // shortcut: only as many rows as stored (row heights and looks are the stored ones)
-        if stored != rows.len() || stored == 0 {
-            return None;
+        let si = t.sections.iter().position(|s| !s.0)?;
+        let sec = &mut t.sections[si];
+        // its headings (and the blank row under them) stay
+        let head = if tb.headers { (spec.heading_rows(&sec.3) + tb.spacer as usize).min(sec.2.len()) } else { 0 };
+        // shortcut: as many rows as stored keep their heights and looks, those of another count
+        // get their fields', until the stored rows are told apart
+        if head + rows.len() != sec.2.len() {
+            let size = tb.body_looks.iter().map(|l| l.size).fold(0.0, f64::max);
+            sec.2.truncate(head);
+            sec.2.resize(head + rows.len(), size / 72.0 / 12.0 * ROW);
+            t.looks.retain(|k, _| k.0 != si || k.1 < head);
+            t.spans.retain(|k, _| k.0 != si || k.1 < head);
+            t.covered.retain(|k| k.0 != si || k.1 < head);
+            t.computed = head;
         }
-        sec.3.retain(|c| c.0 == 0 || Some(c.0) == total);
-        for (r, (_, _, cells)) in rows.into_iter().enumerate() {
-            for (k, v) in cells.into_iter().enumerate().filter(|(_, v)| !v.is_empty()) {
-                sec.3.push((r + 1, k, v));
-            }
+        sec.3.retain(|c| c.0 < head);
+        // (the columns of fields it no longer has, last first)
+        for gone in spec.stale_columns(sec.1.len(), &sec.3).into_iter().rev() {
+            t.width -= sec.1.remove(gone);
+            // (a heading over several columns stays over the others)
+            let over: Vec<usize> = t.spans.iter().filter(|(k, s)| k.0 == si && k.2 == gone && s.0 > 0).map(|(k, _)| k.1).collect();
+            let at = |r: usize| gone + over.contains(&r) as usize;
+            let left = |k: (usize, usize, usize)| match k.0 == si {
+                true if k.2 == at(k.1) => None,
+                true if k.2 > at(k.1) => Some((k.0, k.1, k.2 - 1)),
+                _ => Some(k),
+            };
+            sec.3 = sec.3.drain(..).filter_map(|c| Some((c.0, left((si, c.0, c.1))?.2, c.2))).collect();
+            t.looks = t.looks.drain().filter_map(|(k, l)| Some((left(k)?, l))).collect();
+            t.covered = t.covered.drain().filter_map(left).collect();
+            t.spans = t.spans.drain().filter_map(|(k, (right, down))| Some((left(k)?, (right - (k.0 == si && right > 0 && (k.2..=k.2 + right).contains(&gone)) as usize, down)))).collect();
+        }
+        for (r, row) in rows.into_iter().enumerate() {
+            sec.3.extend(row.into_iter().enumerate().filter(|c| !c.1.is_empty()).map(|(k, v)| (head + r, k, v)));
         }
         Some(t)
+    }
+
+    /// A line of a schedule (paper feet) in line style (category) `style`; -1: none.
+    fn table_line(&self, out: &mut Sheet2d, style: i64, a: P2, b: P2) {
+        let m = |x: f64| (x * FEET) as f32;
+        if style == -1 {
+            return;
+        }
+        let pieces = self.ann.category_line(style, &[a, b]).unwrap_or_else(|| vec![(vec![a, b], self.ann.pen(1), [0; 3])]);
+        out.strokes.extend(pieces.into_iter().map(|(pts, w, color)| Stroke2d { pts: pts.iter().map(|q| [m(q[0]), m(q[1])]).collect(), width: m(w), color }));
     }
 
     fn draw_table(&self, out: &mut Sheet2d, tb: &Table, o: V3, body: &[Vec<String>]) -> Option<[f64; 4]> {
@@ -3602,7 +3822,14 @@ impl Sheets {
             return None;
         }
         // its lines: each row's when it shows grid lines, its outline when it shows one
-        let rect = |out: &mut Sheet2d, y0: f64, y1: f64| out.lines.push(vec![[m(o[0]), m(y0)], [m(o[0] + width), m(y0)], [m(o[0] + width), m(y1)], [m(o[0]), m(y1)], [m(o[0]), m(y0)]]);
+        let line = |out: &mut Sheet2d, style: i64, a: P2, b: P2| self.table_line(out, style, a, b);
+        let rect = |out: &mut Sheet2d, style: i64, y0: f64, y1: f64| {
+            let (x0, x1) = (o[0], o[0] + width);
+            for (a, b) in [([x0, y0], [x1, y0]), ([x1, y0], [x1, y1]), ([x1, y1], [x0, y1]), ([x0, y1], [x0, y0])] {
+                line(out, style, a, b);
+            }
+        };
+        let grid = tb.grid_line;
         // a cell text's height (feet): its size is its capitals' height in 96ths of an inch (on
         // Revit's PDF prints a 11.34 one is 12 pt Arial, capitals 3 mm high)
         let caps = |size: f64| size / 96.0 / 12.0;
@@ -3616,7 +3843,7 @@ impl Sheets {
             let wrap = ((cw - 1.0 / 32.0 / 12.0).max(cw * 0.5) * 1.01 * 0.3048) as f32;
             let n = sw_format::wrapped_rows(text, em, l.bold, wrap, 0.0127);
             let face = (l.bold, l.italic);
-            l.size / 72.0 / 12.0 * 1.475 + (n - 1) as f64 * sw_format::line_pitch(em, face, face) as f64 / 0.3048
+            l.size / 72.0 / 12.0 * ROW + (n - 1) as f64 * sw_format::line_pitch(em, face, face) as f64 / 0.3048
         };
         // a cell's text: its look's size, weight and alignment (a margin from the side it is
         // aligned to), else most of the row shrunk to fit
@@ -3637,15 +3864,15 @@ impl Sheets {
             let turn = look.map_or(0.0, |l| l.angle).to_radians();
             if turn.abs() > 1e-6 {
                 // (at its cell's bottom or top, 1/32" in from it, when it is aligned there: it
-                // reads from there, AC-101's vertical headings; else centred)
+                // reads from there, as vertical headings do; else centred)
                 let (up, inset) = (turn.sin() > 0.0, 1.0 / 32.0 / 12.0);
                 let (y, halign) = match look.map_or(4, |l| l.valign) {
                     8 => (y0 + inset, if up { 0 } else { 2 }),
                     0 => (y1 - inset, if up { 2 } else { 0 }),
                     _ => ((y0 + y1) * 0.5, 1),
                 };
-                // (wrapped 1/64" short of its cell's height, a word longer than it broken: "RENDEMEN" / "T",
-                // "T." / "SOR.", AC-101)
+                // (wrapped 1/64" short of its cell's height, a word longer than it broken
+                // between its letters)
                 let wrap = if wrap { m((y1 - y0 - inset * 0.5).max((y1 - y0) * 0.5)) } else { 0.0 };
                 out.texts.push(Text2d { pos: [m(cx + cw * 0.5), m(y)], dir: [turn.cos() as f32, turn.sin() as f32], height: m(th), halign, valign: 1, text: text.to_string(), bold, color, font, italic, underline, wrap, break_words: wrap > 0.0, ..Default::default() });
                 return;
@@ -3658,7 +3885,7 @@ impl Sheets {
                 _ => (cx + cw * 0.5, 1),
             };
             // (wrapped 1/64" short of each side of its cell, as Revit wraps it: measured on its
-            // PDF prints of the AC-70x and AC-101 schedules)
+            // PDF prints of several schedules)
             let mut wrap = if wrap { m((cw - margin).max(cw * 0.5)) } else { 0.0 };
             let mut text = text.to_string();
             if fixed && wrap > 0.0 {
@@ -3684,12 +3911,12 @@ impl Sheets {
                 let (y0, y1) = if up { (y, y + pitch) } else { (y - pitch, y) };
                 (*lo, *hi) = (lo.min(y0), hi.max(y1));
                 if tb.grid {
-                    rect(out, y0, y1);
+                    rect(out, grid, y0, y1);
                 }
                 let mut x = o[0];
                 for (k, w) in cols.iter().enumerate() {
                     if k > 0 && tb.grid {
-                        out.lines.push(vec![[m(x), m(y0)], [m(x), m(y1)]]);
+                        line(out, grid, [x, y0], [x, y1]);
                     }
                     if let Some(t) = row.get(k).filter(|t| !t.is_empty()) {
                         put(out, t, tb.body_looks.get(k), x, *w, y0, y1, false, false);
@@ -3700,12 +3927,26 @@ impl Sheets {
             }
             y
         };
+        let titled = tb.sections.iter().any(|s| s.0);
         // bottom of the title (top of the fixed height)
         let mut below_title = y;
         let sections: Vec<(usize, &(bool, Vec<f64>, Vec<f64>, Vec<(usize, usize, String)>))> = if up { tb.sections.iter().enumerate().rev().collect() } else { tb.sections.iter().enumerate().collect() };
         for (si, (title, cols, rows, cells)) in sections {
+            // (thousands of rows: each one's cells at hand)
+            let mut by_row: Vec<Vec<&(usize, usize, String)>> = vec![Vec::new(); rows.len()];
+            for c in cells {
+                if let Some(l) = by_row.get_mut(c.0) {
+                    l.push(c);
+                }
+            }
+            let look_at = |r: usize, k: usize| if *title || r < tb.computed { tb.looks.get(&(si, r, k)) } else { tb.body_looks.get(k) };
             // its column headers, unless hidden
             if !*title && !tb.headers {
+                continue;
+            }
+            // a list of nothing without any heading (typed-in tables: all their cells are the
+            // title's) draws no rows
+            if !*title && titled && cells.is_empty() && tb.fixed.is_none() && body.is_empty() {
                 continue;
             }
             // with merged cells: each area drawn whole from its first cell (its background,
@@ -3719,17 +3960,17 @@ impl Sheets {
                     xs.push(xs[xs.len() - 1] + w);
                 }
                 let fits = |r: usize| -> f64 {
-                    cells
+                    by_row[r]
                         .iter()
-                        .filter(|c| !*title && c.0 == r && c.1 < cols.len())
+                        .filter(|c| !*title && c.1 < cols.len())
                         .filter(|c| tb.spans.get(&(si, r, c.1)).is_none_or(|s| s.1 == 0))
                         .map(|c| {
                             let k1 = (c.1 + tb.spans.get(&(si, r, c.1)).map_or(0, |s| s.0)).min(cols.len() - 1);
-                            body_row(tb.looks.get(&(si, r, c.1)), &c.2, xs[k1 + 1] - xs[c.1])
+                            body_row(look_at(r, c.1), &c.2, xs[k1 + 1] - xs[c.1])
                         })
                         .fold(0.0, f64::max)
                 };
-                let heights: Vec<f64> = (0..n).map(|r| if *title && !cells.iter().any(|c| c.0 == r) { rows[r] } else { rows[r].max(tb.pitch).max(fits(r)) }.max(0.005)).collect();
+                let heights: Vec<f64> = (0..n).map(|r| if *title && by_row[r].is_empty() { rows[r] } else { rows[r].max(tb.pitch).max(fits(r)) }.max(0.005)).collect();
                 let (mut tops, mut bots) = (vec![0.0; n], vec![0.0; n]);
                 if up {
                     for r in (0..n).rev() {
@@ -3754,15 +3995,29 @@ impl Sheets {
                         let (right, down) = tb.spans.get(&(si, r, k)).copied().unwrap_or((0, 0));
                         let (k1, r1) = ((k + right).min(cols.len() - 1), (r + down).min(n - 1));
                         let (x0, x1, y0, y1) = (xs[k], xs[k1 + 1], bots[r1], tops[r]);
-                        let look = tb.looks.get(&(si, r, k));
+                        let look = look_at(r, k);
                         if let Some(bg) = look.and_then(|l| l.background) {
                             let q = |x: f64, y: f64| [m(x), m(y)];
                             out.fills.push(Fill2d { tris: vec![[q(x0, y0), q(x1, y0), q(x1, y1)], [q(x0, y0), q(x1, y1), q(x0, y1)]], color: bg, under: None });
                         }
+                        // its borders, each in its line style: a cell draws its left and top ones,
+                        // the last column its right one too, the last row its bottom one (an
+                        // edge between two cells is in the style the right or lower one gives it)
                         if tb.grid {
-                            out.lines.push(vec![[m(x0), m(y0)], [m(x1), m(y0)], [m(x1), m(y1)], [m(x0), m(y1)], [m(x0), m(y0)]]);
+                            let [left, right, top, bottom] = look.and_then(|l| l.borders).unwrap_or([grid; 4]);
+                            line(out, left, [x0, y1], [x0, y0]);
+                            // (the body's first row stands on the title's last one's line)
+                            if *title || r > 0 || !titled {
+                                line(out, top, [x1, y1], [x0, y1]);
+                            }
+                            if k1 + 1 == cols.len() {
+                                line(out, right, [x1, y0], [x1, y1]);
+                            }
+                            if r1 + 1 == n {
+                                line(out, bottom, [x0, y0], [x1, y0]);
+                            }
                         }
-                        let text = cells.iter().find(|c| c.0 == r && c.1 == k).map(|c| c.2.clone()).or_else(|| (*title && r == 0 && k == 0 && !cells.iter().any(|c| c.0 == 0) && !tb.name.is_empty()).then(|| tb.name.clone()));
+                        let text = by_row[r].iter().find(|c| c.1 == k).map(|c| c.2.clone()).or_else(|| (*title && r == 0 && k == 0 && !cells.iter().any(|c| c.0 == 0) && !tb.name.is_empty()).then(|| tb.name.clone()));
                         if let Some(text) = text {
                             put(out, &text, look, x0, x1 - x0, y0, y1, true, *title);
                         }
@@ -3779,21 +4034,21 @@ impl Sheets {
             for r in rows_order {
                 // at least a text line high: rows with text, and all rows below the title; as
                 // high as their cells' texts need
-                let texted = cells.iter().any(|c| c.0 == r);
-                let lone = cols.len() <= 1 || cells.iter().filter(|c| c.0 == r).count() <= 1;
-                let fits = cells.iter().filter(|c| !*title && c.0 == r).map(|c| body_row(tb.looks.get(&(si, r, c.1)), &c.2, if lone { width } else { cols.get(c.1).copied().unwrap_or(width) })).fold(0.0, f64::max);
+                let texted = !by_row[r].is_empty();
+                let lone = cols.len() <= 1 || by_row[r].len() <= 1;
+                let fits = by_row[r].iter().filter(|_| !*title).map(|c| body_row(look_at(r, c.1), &c.2, if lone { width } else { cols.get(c.1).copied().unwrap_or(width) })).fold(0.0, f64::max);
                 let h = if *title && !texted { rows[r] } else { rows[r].max(tb.pitch).max(fits) }.max(0.005);
                 let (y0, y1) = if up { (y, y + h) } else { (y - h, y) };
                 (lo, hi) = (lo.min(y0), hi.max(y1));
                 // its background (a title cell's colour, over the whole row it spans)
-                if let Some(bg) = (0..cols.len()).find_map(|k| tb.looks.get(&(si, r, k)).and_then(|l| l.background)) {
+                if let Some(bg) = (0..cols.len()).find_map(|k| look_at(r, k).and_then(|l| l.background)) {
                     let q = |x: f64, y: f64| [m(x), m(y)];
                     out.fills.push(Fill2d { tris: vec![[q(o[0], y0), q(o[0] + width, y0), q(o[0] + width, y1)], [q(o[0], y0), q(o[0] + width, y1), q(o[0], y1)]], color: bg, under: None });
                 }
                 if tb.grid {
-                    rect(out, y0, y1);
+                    rect(out, grid, y0, y1);
                 }
-                let mut row_cells: Vec<(usize, usize, String)> = cells.iter().filter(|c| c.0 == r).cloned().collect();
+                let mut row_cells: Vec<(usize, usize, String)> = by_row[r].iter().map(|c| (*c).clone()).collect();
                 if *title && row_cells.is_empty() && !tb.name.is_empty() {
                     row_cells.push((r, 0, tb.name.clone()));
                 }
@@ -3801,11 +4056,11 @@ impl Sheets {
                 let mut x = o[0];
                 for (k, w) in cols.iter().enumerate() {
                     if multi && k > 0 && tb.grid {
-                        out.lines.push(vec![[m(x), m(y0)], [m(x), m(y1)]]);
+                        line(out, grid, [x, y0], [x, y1]);
                     }
                     if let Some(c) = row_cells.iter().find(|c| c.1 == k) {
                         let (cx, cw) = if multi { (x, *w) } else { (o[0], width) };
-                        put(out, &c.2, tb.looks.get(&(si, r, k)), cx, cw, y0, y1, true, *title);
+                        put(out, &c.2, look_at(r, k), cx, cw, y0, y1, true, *title);
                     }
                     x += w;
                 }
@@ -3840,28 +4095,28 @@ impl Sheets {
             let cols = tb.sections.iter().rev().find(|s| !s.0).map(|s| s.1.clone()).unwrap_or_else(|| vec![width]);
             // rows of about 1.5 times its text (measured: 5.9 mm for 11.3 pt)
             let size = tb.body_looks.iter().map(|l| l.size).fold(0.0, f64::max);
-            let pitch = if size > 0.0 { size / 72.0 / 12.0 * 1.475 } else { tb.pitch.max(0.005) };
+            let pitch = if size > 0.0 { size / 72.0 / 12.0 * ROW } else { tb.pitch.max(0.005) };
             if tb.spacer && !rows.is_empty() {
                 y -= pitch;
             }
             for (key, text) in &rows {
                 let (key, text) = (key.as_str(), *text);
-                // (as high as its text wrapped at its column's width needs: "… (HORS LOT) -" /
-                // "ARCHITECTE.", P-212)
+                // (as high as its text wrapped at its column's width needs: a long keynote on
+                // two rows)
                 let tall = cols.get(1).map_or(0.0, |w| body_row(tb.body_looks.get(1), text, *w));
                 let (y0, y1) = (y - pitch.max(tall), y);
                 lo = lo.min(y0);
                 if tb.grid {
-                    rect(out, y0, y1);
+                    rect(out, grid, y0, y1);
                 }
                 let mut x = o[0];
                 for (k, w) in cols.iter().enumerate() {
                     if k > 0 && tb.grid {
-                        out.lines.push(vec![[m(x), m(y0)], [m(x), m(y1)]]);
+                        line(out, grid, [x, y0], [x, y1]);
                     }
                     let t = if k == 0 { key } else if k == 1 { text } else { "" };
                     if !t.is_empty() {
-                        // (its number level with the text's first line: "3", P-212)
+                        // (its number level with the text's first line)
                         put(out, t, tb.body_looks.get(k), x, *w, if k == 1 { y0 } else { y1 - pitch }, y1, k == 1, false);
                     }
                     x += w;
@@ -3869,8 +4124,8 @@ impl Sheets {
                 y = y0;
             }
         }
-        if tb.outline && !tb.grid {
-            rect(out, lo, hi);
+        if tb.outline {
+            rect(out, tb.outline_line, lo, hi);
         }
         let bounds = |lo: f64| Some([o[0], lo.min(y), o[0] + width, hi]);
         // fixed height: empty body rows down to its bottom, with the columns of the headers
@@ -3878,13 +4133,13 @@ impl Sheets {
         let pitch = tb.pitch.max(0.005);
         let n = ((y - (below_title - fixed)) / pitch + 1e-6).floor().max(0.0) as usize;
         let cols = tb.sections.iter().rev().find(|s| !s.0).map(|s| s.1.clone()).unwrap_or_default();
-        for _ in 0..n.min(500) {
+        for _ in 0..if tb.grid { n.min(500) } else { 0 } {
             let (y0, y1) = (y - pitch, y);
-            rect(out, y0, y1);
+            rect(out, grid, y0, y1);
             let mut x = o[0];
             for w in cols.iter().take(cols.len().saturating_sub(1)) {
                 x += w;
-                out.lines.push(vec![[m(x), m(y0)], [m(x), m(y1)]]);
+                line(out, grid, [x, y0], [x, y1]);
             }
             y = y0;
         }
@@ -3893,7 +4148,7 @@ impl Sheets {
 
     /// A model view on the sheet: the edges of the elements it sees, clipped by its crop
     /// region, at the viewport's scale. Returns the frame (feet, paper).
-    fn draw_view(&self, out: &mut Sheet2d, view: &ViewInfo, vp: &Vp, edges: &Edges<'_>) -> Option<[f64; 4]> {
+    fn draw_view(&self, out: &mut Sheet2d, view: &ViewInfo, vp: &Vp, edges: &Edges) -> Option<[f64; 4]> {
         let f0 = out.fills.len();
         let crop = self.crops.get(&vp.view);
         // view axes: the crop basis, else the view directions
@@ -3932,11 +4187,16 @@ impl Sheets {
             [dot(d, bx), dot(d, by), dot(d, nz)]
         };
         let back = |k: &Clip, c: V3| -> V3 { std::array::from_fn(|i| k.orig[i] + k.ax[0][i] * c[0] + k.ax[1][i] * c[1] + k.ax[2][i] * c[2]) };
-        let hlr_on = std::env::var_os("RVT_NO_HLR").is_none();
+        // a crop sketched otherwise than as a rectangle: its outline in the view's plane
+        let crop_shape: Vec<Vec<P2>> = self.crop_shapes.get(&vp.view).filter(|_| cropped).map_or(Vec::new(), |s| s.iter().map(|l| l.iter().map(|e| proj(e[0])).collect()).collect());
+        // (a wireframe view hides nothing)
+        let hlr_on = view.surfaces != WIREFRAME && std::env::var_os("RVT_NO_HLR").is_none();
         let mut segs: Vec<[V3; 2]> = Vec::new();
         // colour of each segment's element (MEP system), same index
         let mut seg_colors: Vec<Option<SegStyle>> = Vec::new();
         let mut tris: Vec<[V3; 3]> = Vec::new();
+        // the colour of each one's material (a shaded view)
+        let mut tri_colors: Vec<Option<[u8; 3]>> = Vec::new();
         // the cut plane (plans: the cut height; sections and elevations: their line), on the
         // side of the kept box towards the viewer, in clip coordinates
         let cut_z = keep.filter(|_| !view.class.to_ascii_lowercase().contains("3d")).and_then(|k| {
@@ -3948,6 +4208,9 @@ impl Sheets {
         let mut cut_colors: Vec<[u8; 3]> = Vec::new();
         // the cut pieces of each hatched element
         let mut hatch_runs: Vec<std::ops::Range<usize>> = Vec::new();
+        // the sections cut in the solid pattern: whole outlines (even past the crop) and colour
+        // (none in a view of an MEP discipline: the same volume, seen in both kinds of view)
+        let mut cut_fills: Vec<(Vec<[P2; 2]>, [u8; 3])> = Vec::new();
         // faces filled by a view filter's projection fill: (triangle, pattern, colour)
         // (and the weight of its pattern's lines: the element's projection lines')
         let mut fill_tris: Vec<([V3; 3], i64, [u8; 3], f64)> = Vec::new();
@@ -3970,9 +4233,6 @@ impl Sheets {
         // the detail level: its template's, its own, its primary view's (fine by default)
         let detail = [self.views.get(&view.template), Some(view), self.views.get(&view.primary)].into_iter().flatten().map(|v| v.detail).find(|d| (1..=3).contains(d)).unwrap_or(3);
         let plan_view = view.dir.is_some_and(|d| d[2].abs() > 0.99);
-        // (a view on a sheet drawn whole; one drawn alone, a working view of the whole model,
-        // only up to `MAX_SEGMENTS`)
-        let max_segments = if vp.owner > 0 { usize::MAX } else { MAX_SEGMENTS };
         // (debugging: what each element added, to name those in a region of the sheet)
         let mut owners: Vec<(i64, i64, usize, usize, usize, usize, usize, usize)> = Vec::new();
         // whose each segment and each face is (index in `who`)
@@ -3980,9 +4240,25 @@ impl Sheets {
         // a category's level: the one the view (its template, its primary) sets it to, else
         // the view's
         let detail_of = |cat: i64| [self.views.get(&view.template), Some(view), self.views.get(&view.primary)].into_iter().flatten().find_map(|v| v.cat_detail.iter().find(|c| c.0 == cat).map(|c| c.1)).unwrap_or(detail);
+        // (their elements)
+        let mut who_id: Vec<i64> = Vec::new();
+        // (the height of the cut plane for each, in a plan)
+        let mut cut_at: Vec<f64> = Vec::new();
+        // (a view drawn alone: the edges it is to need worked out by all cores first)
+        if vp.owner < 0 && !drafting {
+            crate::par_map(edges.items.len(), |i| {
+                let (id, cat, lo, hi, levels, mesh) = &edges.items[i];
+                if !self.hides(view, *id, *cat) && !keep.is_some_and(|k| k.misses(ft(*lo), ft(*hi))) {
+                    levels.at(detail_of(*cat), *cat, *lo, *hi, mesh.as_deref());
+                }
+            });
+        }
         for (id, cat, lo, hi, levels, mesh) in edges.items.iter().filter(|_| !drafting) {
+            let mesh = mesh.as_deref();
+            who_id.push(*id);
             let detail = detail_of(*cat);
-            let (list, smooth) = (&levels[(detail - 1).clamp(0, 2) as usize].0, &levels[(detail - 1).clamp(0, 2) as usize].1);
+            // (worked out only once the element is known to show)
+            let lines = std::cell::LazyCell::new(|| levels.at(detail, *cat, *lo, *hi, mesh));
             let me = who.len().saturating_sub(1) as u32;
             seg_owner.resize(segs.len(), me);
             tri_owner.resize(tris.len(), me);
@@ -3992,7 +4268,7 @@ impl Sheets {
             // inside a plan region: its own view range
             // (Revit shows the part of an element inside a region with the region's range, the
             // rest with the view's: a region it reaches that shows it, else the view's range when
-            // it reaches past the regions, else the region holding it; AC-211, AC-225)
+            // it reaches past the regions, else the region holding it)
             let region = match (&keep, regions.is_empty()) {
                 (Some(_), false) => {
                     let (a, b) = (ft(*lo), ft(*hi));
@@ -4015,23 +4291,28 @@ impl Sheets {
             };
             // ducts, pipes and the like above the cut plane: shown up to the top clip plane
             let top = region.map(|r| r.3).or(view_top);
+            let top_z = top.filter(|t| t.is_finite());
             let to_top = |k: Clip, top: f64| {
                 let c = (top - k.orig[2]) * k.ax[2][2].signum();
                 if dot(k.ax[2], nz) < 0.0 { Clip { lo: [k.lo[0], k.lo[1], k.lo[2].min(c)], ..k } } else { Clip { hi: [k.hi[0], k.hi[1], k.hi[2].max(c)], ..k } }
             };
+            cut_at.push(match (keep_e, plan_view) {
+                (Some(k), true) => (k.orig[2] + k.ax[2][2] * if k.ax[2][2] < 0.0 { k.lo[2] } else { k.hi[2] } - o[2]) * nz[2],
+                _ => f64::INFINITY,
+            });
             let range = match (keep_e, top) {
                 (Some(k), Some(top)) if top.is_finite() => Some(to_top(k, top)),
                 (k, _) => k,
             };
-            // (a plumbing fixture by its origin: P-222's floor drain "SS 03", standing below the
+            // (a plumbing fixture by its origin: a floor drain standing below the
             // plan's range and reaching into it, keeps no tag)
             let origin_out = plan_view && *cat == PLUMBING_FIXTURES && range.zip(self.model_insts.get(id)).is_some_and(|(k, (_, t, _))| {
                 let c = k.coords(t.apply([0.0; 3]));
                 c[2] < k.lo[2] || c[2] > k.hi[2]
             });
             // (a pipe wholly above the view's top clip plane, outside any plan region, with its
-            // centre in the crop: Revit keeps it in the plan's view, so its tag shows: P-151/P-152's
-            // risers "EF - DN250", "A - DN100"; probe_riser.py: no other of 1364 tagged elements,
+            // centre in the crop: Revit keeps it in the plan's view, so its tag shows, as two
+            // risers' do; probed in Revit: no other tagged element does,
             // a generic model and an air terminal above the top stay hidden, as do pipes above a
             // region's top; shortcut: rule from 2 pipes, recheck if a tag of a pipe above shows extra)
             let above_in_crop = plan_view
@@ -4045,14 +4326,21 @@ impl Sheets {
             if above_in_crop && std::env::var_os("ABOVE_DEBUG").is_some() && range.is_some_and(|k| k.misses(ft(*lo), ft(*hi))) {
                 eprintln!("ABOVE {id} {} cat {cat} z {:.3}..{:.3} top {top:?} region {}", vp.view, ft(*lo)[2], ft(*hi)[2], region.is_some());
             }
-            if !self.hides(view, *id, *cat) && (above_in_crop ||!range.is_some_and(|k| k.misses(ft(*lo), ft(*hi)))) && !origin_out {
+            // (one only touching its range's top or bottom: out, a riser starting at its top
+            // clip plane, 1 mm above it in Revit; shortcut: 0.004 ft (1.2 mm) tolerance from that one riser)
+            let touches = range.is_some_and(|k| {
+                let (a, b) = k.box_range(ft(*lo), ft(*hi));
+                b[2] - a[2] > 0.01 && b[2].min(k.hi[2]) - a[2].max(k.lo[2]) < 0.004
+            });
+            let hidden = self.hides(view, *id, *cat);
+            if !hidden && (above_in_crop || !range.is_some_and(|k| k.misses(ft(*lo), ft(*hi)) || touches)) && !origin_out {
                 in_range.insert(*id);
             }
-            if let Some(k) = range.filter(|_| std::env::var_os("TAG_DEBUG").is_some()) {
+            if let Some(k) = range.filter(|_| switch("TAG_DEBUG").is_some()) {
                 let (a, b) = k.box_range(ft(*lo), ft(*hi));
-                range_info.insert(*id, format!("cat {cat} box {:?}..{:?} range {:?}..{:?} hidden {}", a.map(|v| (v * 100.0).round() / 100.0), b.map(|v| (v * 100.0).round() / 100.0), k.lo.map(|v| (v * 100.0).round() / 100.0), k.hi.map(|v| (v * 100.0).round() / 100.0), self.hides(view, *id, *cat)));
+                range_info.insert(*id, format!("cat {cat} box {:?}..{:?} range {:?}..{:?} hidden {}", a.map(|v| (v * 100.0).round() / 100.0), b.map(|v| (v * 100.0).round() / 100.0), k.lo.map(|v| (v * 100.0).round() / 100.0), k.hi.map(|v| (v * 100.0).round() / 100.0), hidden));
             }
-            if std::env::var("RANGE_DEBUG").is_ok_and(|v| v == id.to_string()) {
+            if switch("RANGE_DEBUG").is_some_and(|v| v == id.to_string()) {
                 let c = ft([(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, 0.0]);
                 eprintln!("RANGEC {id} view {} centre {:.2},{:.2} box {:.2},{:.2}..{:.2},{:.2} corners in region {:?}", view.name, c[0], c[1], ft(*lo)[0], ft(*lo)[1], ft(*hi)[0], ft(*hi)[1], region.map(|r| [[ft(*lo)[0], ft(*lo)[1]], [ft(*hi)[0], ft(*lo)[1]], [ft(*hi)[0], ft(*hi)[1]], [ft(*lo)[0], ft(*hi)[1]]].map(|p| inside_poly(&r.0, p))));
                 for r in &regions {
@@ -4065,12 +4353,36 @@ impl Sheets {
                 (Some(_), Some(top)) if (ABOVE_CUT.contains(cat) || self.host_category(*id).is_some_and(|c| ABOVE_CUT.contains(&c))) && top.is_finite() => range,
                 (k, _) => k,
             };
-            if self.hides(view, *id, *cat) || keep_e.is_some_and(|k| k.misses(ft(*lo), ft(*hi))) || !self.shows_in_host(view, *id, detail) {
+            if hidden || keep_e.is_some_and(|k| k.misses(ft(*lo), ft(*hi))) || !self.shows_in_host(view, *id, detail) {
                 continue;
             }
+            // (its box may hold more than its solids: all of these under the plan's depth, it is out,
+            // a floor grating; not one whose family has lines of its own, an opening)
+            let has_lines = || self.model_insts.get(id).and_then(|i| self.sym_family.get(&i.0)).and_then(|f| self.fam_roots.get(f)).is_some_and(|r| !self.ann.family_lines(*r).is_empty());
+            if let (true, Some(k), Some(m)) = (plan_view, keep_e, mesh.and_then(|m| m.bbox())) {
+                let (a, b) = k.box_range(ft(m.0.map(f64::from)), ft(m.1.map(f64::from)));
+                if under_depth(a[2], b[2], &k, dot(k.ax[2], nz) < 0.0) && !has_lines() {
+                    continue;
+                }
+                // (or all of them above its top, even with lines of its own at its level:
+                // openings of the floors above)
+                if range.is_some_and(|r| if dot(r.ax[2], nz) < 0.0 { b[2] < r.lo[2] } else { a[2] > r.hi[2] }) {
+                    continue;
+                }
+            }
+            // (a window, casework or generic model above the cut plane shows, up to the top clip
+            // plane, when its extents, its own lines too, reach the cut: a ceiling hatch, not
+            // flush valves)
+            let keep_e = match (keep_e, mesh.and_then(|m| m.bbox())) {
+                (Some(k), Some(m)) if plan_view && [-2000014, -2001000, -2000151].contains(cat) => {
+                    let (a, b) = k.box_range(ft(m.0.map(f64::from)), ft(m.1.map(f64::from)));
+                    if if dot(k.ax[2], nz) < 0.0 { b[2] < k.lo[2] } else { a[2] > k.hi[2] } { range } else { keep_e }
+                }
+                _ => keep_e,
+            };
             // in a plan, the view depth picks the elements shown but cuts none of them: one
             // reaching below it is drawn whole (an elbow turning down through it)
-            let keep_e = if plan_view && std::env::var_os("RVT_DEPTH_CLIP").is_none() { keep_e.map(|k| Clip { hi: [k.hi[0], k.hi[1], if dot(k.ax[2], nz) < 0.0 { f64::INFINITY } else { k.hi[2] }], lo: [k.lo[0], k.lo[1], if dot(k.ax[2], nz) > 0.0 { f64::NEG_INFINITY } else { k.lo[2] }], ..k }) } else { keep_e };
+            let keep_e = if plan_view && switch("RVT_DEPTH_CLIP").is_none() { keep_e.map(|k| Clip { hi: [k.hi[0], k.hi[1], if dot(k.ax[2], nz) < 0.0 { f64::INFINITY } else { k.hi[2] }], lo: [k.lo[0], k.lo[1], if dot(k.ax[2], nz) > 0.0 { f64::NEG_INFINITY } else { k.lo[2] }], ..k }) } else { keep_e };
             drawn.insert(*id);
             // the view's filters: line colour, fill, halftone (its own graphics in the view first)
             let look = self.elem_look(view, *id, self.filter_look(view, *id, *cat));
@@ -4088,14 +4400,14 @@ impl Sheets {
                     .or(sys)
                     .or(st.map(|s| s.1))
                     .map(|c| if look.halftone { halftone(c) } else { c })
-                    .or(look.halftone.then_some([128, 128, 128]))
+                    .or(look.halftone.then_some(halftone([0; 3])))
                     .map(|c| (look.pen.or(sys_pen).or(st.map(|s| s.0)).map_or(self.ann.pen(1), |p| self.ann.model_pen(p, vp.scale)), c, look.pattern.or(sys_pattern).or(st.map(|s| s.2)).unwrap_or(-3000010)))
             };
             let edge_look = |sub: i64| look_of(if sub != -1 { self.ann.subcategory_style(sub).or(style) } else { style });
-            if std::env::var("RVT_LOOK_DEBUG").is_ok_and(|v| v == id.to_string()) {
-                let subs: std::collections::BTreeSet<i64> = list.iter().map(|e| e.1).collect();
+            if switch("RVT_LOOK_DEBUG").is_some_and(|v| v == id.to_string()) {
+                let subs: std::collections::BTreeSet<i64> = lines.0.iter().map(|e| e.1).collect();
                 eprintln!("EDGES {id} cat {cat} style {style:?} subs {:?} mesh cats {:?}", subs.iter().map(|s| (*s, self.ann.subcategory_style(*s), edge_look(*s))).collect::<Vec<_>>(), mesh.map(|m| m.cats.clone()));
-                for e in list.iter() {
+                for e in lines.0.iter() {
                     let f = |p: V3| format!("({:.3} {:.3} {:.3})", p[0], p[1], p[2]);
                     eprintln!("  edge {} {}", f(e.0[0]), f(e.0[1]));
                 }
@@ -4128,9 +4440,31 @@ impl Sheets {
                     }
                 }
             }
-            // a duct or pipe seen from above: its outline (two sides and its ends), as Revit
-            // draws it, rather than the edges of its faceted mesh
-            let outline = self.mep_lines.get(id).zip(self.mep_widths.get(id)).filter(|_| view.dir.is_some_and(|d| d[2].abs() > 0.99) && keep_e.is_some());
+            // a duct or pipe seen from above, or in a section: its outline (two sides and its
+            // ends), as Revit draws it, rather than the edges of its faceted mesh
+            let whole = self.mep_lines.get(id).zip(self.mep_widths.get(id)).map(|(l, w)| (*l, *w));
+            let rect = self.duct_sections.get(id).filter(|_| !self.mep_size_texts.get(id).is_some_and(|t| t.contains(['ø', 'Ø', '⌀'])));
+            let outline = match &keep_e {
+                Some(_) if plan_view => whole,
+                // (in a section, the part within its depth; one the section plane cuts along its
+                // length is drawn whole, one it crosses at an angle by its mesh, as a rectangular
+                // one that shows two of its faces)
+                Some(k) if !view.class.to_ascii_lowercase().contains("3d") => whole.and_then(|((a, b), w)| {
+                    let (p, q) = (k.coords(a), k.coords(b));
+                    let end_on = (p[0] - q[0]).hypot(p[1] - q[1]) <= dot(sub(q, p), sub(q, p)).sqrt() * 0.01;
+                    if !end_on {
+                        if rect.is_some_and(|(_, up, _)| (0.01..0.99).contains(&dot(*up, nz).abs())) {
+                            return None;
+                        }
+                        let r = self.duct_sections.get(id).map_or(w, |s| w.max(s.0)) * 0.5;
+                        return (p[2].min(q[2]) >= k.lo[2] - r && p[2].max(q[2]) <= k.hi[2] + r).then_some(((a, b), w));
+                    }
+                    let deep = Clip { lo: [f64::NEG_INFINITY, f64::NEG_INFINITY, k.lo[2]], hi: [f64::INFINITY, f64::INFINITY, k.hi[2]], ..*k };
+                    deep.segment(p, q).map(|(p, q)| ((back(k, p), back(k, q)), w))
+                }),
+                _ => None,
+            };
+            let outline = outline.as_ref().map(|(l, w)| (l, w));
             let around = |(a, b): &(V3, V3), r: f64| -> Vec<[V3; 2]> {
                 {
                     let (pa, pb) = (to_view(*a), to_view(*b));
@@ -4139,8 +4473,8 @@ impl Sheets {
                     if l <= 1e-6_f64.max(dot(sub(*b, *a), sub(*b, *a)).sqrt() * 0.01) {
                         // seen end on (within a hundredth of its length): a circle (a rectangular
                         // duct's section is drawn by `section`)
-                        (0..24).map(|i| {
-                            let (t0, t1) = (i as f64 / 24.0 * std::f64::consts::TAU, (i + 1) as f64 / 24.0 * std::f64::consts::TAU);
+                        (0..48).map(|i| {
+                            let (t0, t1) = (i as f64 / 48.0 * std::f64::consts::TAU, (i + 1) as f64 / 48.0 * std::f64::consts::TAU);
                             [[pa[0] + r * t0.cos(), pa[1] + r * t0.sin(), pa[2]], [pa[0] + r * t1.cos(), pa[1] + r * t1.sin(), pa[2]]]
                         }).collect()
                     } else {
@@ -4157,17 +4491,11 @@ impl Sheets {
             }
             // (a rectangular duct seen end on: its section, its width across and its height along
             // its up, corners in view coordinates, in turn)
-            let rect = self.duct_sections.get(id).filter(|_| !self.mep_size_texts.get(id).is_some_and(|t| t.contains(['ø', 'Ø', '⌀'])));
-            // (`grow`: past each side, for its insulation)
-            let section_at = |grow: f64| outline.and_then(|((a, b), w)| {
-                let (h, up, _) = rect?;
-                let (pa, pb) = (to_view(*a), to_view(*b));
+            // the directions of its width and of its height
+            let sides = outline.and_then(|((a, b), _)| {
+                let (_, up, _) = rect?;
                 let d = sub(*b, *a);
                 let l = dot(d, d).sqrt().max(1e-12);
-                // (end on: seen within a hundredth of its length)
-                if (pb[0] - pa[0]).hypot(pb[1] - pa[1]) > 1e-6_f64.max(l * 0.01) {
-                    return None;
-                }
                 let n = [d[0] / l, d[1] / l, d[2] / l];
                 let u = sub(*up, n.map(|x| x * dot(*up, n)));
                 let lu = dot(u, u).sqrt();
@@ -4175,62 +4503,135 @@ impl Sheets {
                     return None;
                 }
                 let u = u.map(|x| x / lu);
-                let side = [u[1] * n[2] - u[2] * n[1], u[2] * n[0] - u[0] * n[2], u[0] * n[1] - u[1] * n[0]];
+                Some(([u[1] * n[2] - u[2] * n[1], u[2] * n[0] - u[0] * n[2], u[0] * n[1] - u[1] * n[0]], u))
+            });
+            // half its width as the view shows it: a rectangle's sides across its axis
+            let half = outline.map_or(0.0, |((a, b), w)| match (rect, sides) {
+                (Some((h, ..)), Some((side, u))) => {
+                    let (pa, pb) = (to_view(*a), to_view(*b));
+                    let l = (pb[0] - pa[0]).hypot(pb[1] - pa[1]).max(1e-12);
+                    let m = [(pa[1] - pb[1]) / l, (pb[0] - pa[0]) / l];
+                    let seen = |v: V3| {
+                        let q = to_view([a[0] + v[0], a[1] + v[1], a[2] + v[2]]);
+                        ((q[0] - pa[0]) * m[0] + (q[1] - pa[1]) * m[1]).abs()
+                    };
+                    seen(side) * w * 0.5 + seen(u) * h * 0.5
+                }
+                _ => w * 0.5,
+            });
+            // (`grow`: past each side, for its insulation)
+            let section_at = |grow: f64| outline.and_then(|((a, b), w)| {
+                let (h, ..) = rect?;
+                let (pa, pb) = (to_view(*a), to_view(*b));
+                let d = sub(*b, *a);
+                // (end on: seen within a hundredth of its length)
+                if (pb[0] - pa[0]).hypot(pb[1] - pa[1]) > 1e-6_f64.max(dot(d, d).sqrt() * 0.01) {
+                    return None;
+                }
+                let (side, u) = sides?;
                 Some([(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(i, j): (f64, f64)| to_view(std::array::from_fn(|k| a[k] + side[k] * i * (w * 0.5 + grow) + u[k] * j * (h * 0.5 + grow)))))
             });
             let section = section_at(0.0);
-            let outline_segs: Vec<[V3; 2]> = outline.map_or_else(Vec::new, |((a, b), w)| match section {
+            // a flexible one (none where it is seen end on: its mesh)
+            let half = if outline.is_none() { self.mep_widths.get(id).map_or(half, |w| w * 0.5) } else { half };
+            let flex = self.flex_lines.get(id).map(|(p, how)| (p.iter().map(|p| to_view(*p)).collect::<Vec<V3>>(), *how));
+            let clip_v = |[p, q]: [V3; 2]| match &keep_e {
+                Some(k) => {
+                    let w = |p: V3| -> V3 { std::array::from_fn(|i| o[i] + bx[i] * p[0] + by[i] * p[1] + nz[i] * p[2]) };
+                    k.segment(k.coords(w(p)), k.coords(w(q))).map(|(p, q)| [to_view(back(k, p)), to_view(back(k, q))])
+                }
+                None => Some([p, q]),
+            };
+            // (on its side nearest the viewer)
+            let raised = |s: [V3; 2]| s.map(|p| [p[0], p[1], p[2] + half]);
+            let flex_segs: Vec<[V3; 2]> = flex.iter().flat_map(|(p, how)| if single { p.windows(2).map(|w| [w[0], w[1]]).collect() } else { flex_pattern(p, half, *how, FLEX_STEP / FEET / vp.scale.max(1e-9)) }).filter_map(clip_v).map(raised).collect();
+            if let (false, false, Some((p, _))) = (single, flex_segs.is_empty(), &flex) {
+                let axis = if *cat == FLEX_DUCTS { FLEX_DUCT_CENTER_LINE } else { FLEX_PIPE_CENTER_LINE };
+                if !self.hides(view, 0, axis) {
+                    let look_c = look_of(self.ann.category_style(axis));
+                    for s in p.windows(2).map(|w| [w[0], w[1]]).filter_map(clip_v).map(raised) {
+                        segs.push(s);
+                        seg_colors.push(look_c);
+                    }
+                }
+            }
+            let outline_segs: Vec<[V3; 2]> = if !flex_segs.is_empty() { flex_segs } else { outline.map_or_else(Vec::new, |((a, b), _)| match section {
                 _ if single => vec![[to_view(*a), to_view(*b)]],
                 Some(c) => (0..4).map(|i| [c[i], c[(i + 1) % 4]]).collect(),
-                None => around(&(*a, *b), w * 0.5),
+                None => around(&(*a, *b), half),
+            }) };
+            // (one seen end on is only its rise or drop symbol, contour included: it rises when
+            // it goes on past the plane nearest the viewer, a plan's top clip plane or a
+            // section's own, else drops)
+            let end_on = !single && outline.is_some_and(|((a, b), _)| {
+                let (p, q) = (to_view(*a), to_view(*b));
+                (p[0] - q[0]).hypot(p[1] - q[1]) <= 1e-6_f64.max(dot(sub(*b, *a), sub(*b, *a)).sqrt() * 0.01)
             });
+            let near = if plan_view { top.map(|t| to_view([0.0, 0.0, t])[2]) } else { keep_e.as_ref().map(|k| to_view(back(k, [0.0, 0.0, if dot(k.ax[2], nz) > 0.0 { k.hi[2] } else { k.lo[2] }]))[2]) };
+            let rises = end_on && whole.zip(near).is_some_and(|(((a, b), _), t)| {
+                let (p, q) = (to_view(a)[2], to_view(b)[2]);
+                p.min(q) < t && t < p.max(q)
+            });
+            let symbol_cat = match (*cat, rises) {
+                (DUCTS, true) => DUCT_RISE,
+                (DUCTS, false) => DUCT_DROP,
+                (_, true) => PIPE_RISE,
+                _ => PIPE_RISE_DROP,
+            };
+            let symbol_shown = end_on && matches!(*cat, DUCTS | PIPES) && !self.hides(view, 0, symbol_cat);
+            let symbol_look = if symbol_shown { look_of(self.ann.category_style(symbol_cat)) } else { line_col };
+            // (the symbol on the element's side nearest the viewer)
+            let front = to_view(ft(*lo))[2].max(to_view(ft(*hi))[2]);
             for sg in &outline_segs {
-                segs.push(*sg);
-                seg_colors.push(line_col);
+                segs.push(if end_on { sg.map(|p| [p[0], p[1], front]) } else { *sg });
+                seg_colors.push(symbol_look);
             }
-            // a duct's centre line (its axis, in the centre line subcategory's style, its
-            // colour); seen end on, its rise or drop symbol: a round duct's circle crossed by a
-            // diagonal ("\" drawn top down, "/" bottom up), a pipe drawn as one line a broken
-            // circle with a tick towards the pipe it turns into (1.5 mm on paper), as Revit
-            // draws them in plan; on the element's top, never hidden by its own faces
+            // a pipe's or round duct's centre line (its axis, in the centre line subcategory's
+            // style, its colour; rectangular ducts have none), a cross twice its (nominal) size
+            // where it is seen end on, with its system type's rise or drop symbol; a pipe drawn as one
+            // line a broken circle with a tick towards the pipe it turns into (1.5 mm on paper);
+            // on the element's top, never hidden by its own faces
             if let Some(((a, b), w)) = outline {
                 let (pa, pb) = (to_view(*a), to_view(*b));
                 // (seen along it unless within a hundredth of its length, as `section`)
                 let along = ((pb[0] - pa[0]).powi(2) + (pb[1] - pa[1]).powi(2)).sqrt() > 1e-6_f64.max(dot(sub(*b, *a), sub(*b, *a)).sqrt() * 0.01);
-                // (the element's side nearest the viewer)
-                let top = to_view(ft(*lo))[2].max(to_view(ft(*hi))[2]);
+                let top = front;
                 let lift = |p: V3| -> V3 {
                     let q = to_view(p);
                     [q[0], q[1], top]
                 };
-                if *cat == DUCTS && along && !single && !self.hides(view, 0, DUCT_CENTER_LINE) {
-                    segs.push([lift(*a), lift(*b)]);
-                    seg_colors.push(look_of(self.ann.category_style(DUCT_CENTER_LINE)));
+                if switch("RISER_DEBUG").is_some() && matches!(*cat, DUCTS | PIPES) {
+                    // (millimetres from the sheet's top left corner)
+                    let e = out.extent;
+                    let mm = |p: V3| [((vp.offset[0] + p[0] * vp.scale) * FEET - e[0] as f64) * 1000.0, (e[3] as f64 - (vp.offset[1] + p[1] * vp.scale) * FEET) * 1000.0].map(|x| (x * 100.0).round() / 100.0);
+                    let ty = self.elem_systems.get(id).and_then(|s| self.system_types.get(s));
+                    eprintln!("RISER {{\"view\": {}, \"id\": {id}, \"cat\": {cat}, \"along\": {along}, \"single\": {single}, \"scale\": {}, \"sys\": {}, \"color\": {:?}, \"flow\": {}, \"w\": {w}, \"za\": {}, \"zb\": {}, \"a\": {:?}, \"b\": {:?}, \"rect\": {:?}, \"cut\": {:?}, \"top\": {:?}, \"links\": {:?}, \"near\": {:?}, \"depths\": {:?}, \"rises\": {rises}}}", vp.view, vp.scale, ty.copied().unwrap_or(-1), self.system_color(*id).unwrap_or_default(), self.duct_sections.get(id).map_or(0, |r| r.2), a[2], b[2], mm(pa), mm(pb), section.map_or_else(Vec::new, |c| c.map(mm).to_vec()), region.map_or(self.plan_range(view).map_or(0.0, |r| r.1), |r| r.2), top_z.unwrap_or(0.0), self.elem_links.get(id).cloned().unwrap_or_default(), near.unwrap_or(-1.0).clamp(-1e9, 1e9), whole.map_or([0.0; 2], |((a, b), _)| [to_view(a)[2], to_view(b)[2]]));
                 }
-                // a rectangular one: the diagonal of its section and the half under it filled,
-                // its right angle at the bottom, on the right when its air flows up ("/"), on the
-                // left when it flows down ("\\")
-                if let (Some(c), true) = (section.filter(|_| *cat == DUCTS && !single), !self.hides(view, 0, DUCT_RISE_DROP)) {
-                    let rd = look_of(self.ann.category_style(DUCT_RISE_DROP));
-                    let flow = rect.map_or(0, |r| r.2);
-                    let up = (b[2] - a[2]) * if flow == 0 { 1.0 } else { flow as f64 } > 0.0;
-                    let c = c.map(|q| [q[0], q[1], top]);
-                    let bottom = (0..4).min_by(|&i, &j| (c[i][1] + c[(i + 1) % 4][1]).total_cmp(&(c[j][1] + c[(j + 1) % 4][1]))).unwrap_or(0);
-                    let (i, j) = (bottom, (bottom + 1) % 4);
-                    let (bl, br) = if c[i][0] <= c[j][0] { (i, j) } else { (j, i) };
-                    let other = |k: usize, not: usize| if (k + 1) % 4 != not { (k + 1) % 4 } else { (k + 3) % 4 };
-                    let (tl, tr) = (other(bl, br), other(br, bl));
-                    let (diag, tri) = if up { ([c[bl], c[tr]], [c[bl], c[br], c[tr]]) } else { ([c[tl], c[br]], [c[tl], c[bl], c[br]]) };
-                    segs.push(diag);
-                    seg_colors.push(rd);
-                    // (filled in the rise/drop style's own colour: black, whatever the system's)
-                    let fill = self.ann.category_style(DUCT_RISE_DROP).map_or([0; 3], |st| st.1);
-                    sym_fills.push((tri, if look.halftone { halftone(fill) } else { fill }));
-                } else if *cat == DUCTS && !along && !self.hides(view, 0, DUCT_RISE_DROP) {
-                    let r = w * 0.5 * std::f64::consts::FRAC_1_SQRT_2;
-                    let (dx, dy) = if a[2] > b[2] { (-r, r) } else { (r, r) };
-                    segs.push([lift([a[0] + dx, a[1] + dy, a[2]]), lift([a[0] - dx, a[1] - dy, a[2]])]);
-                    seg_colors.push(look_of(self.ann.category_style(DUCT_RISE_DROP)));
+                let axis_cat = if *cat == DUCTS { DUCT_CENTER_LINE } else { PIPE_CENTER_LINE };
+                if matches!(*cat, DUCTS | PIPES) && !single && rect.is_none() && !(along && view.pictured()) && !self.hides(view, 0, axis_cat) {
+                    let look_c = look_of(self.ann.category_style(axis_cat));
+                    let c = lift(*a);
+                    let w = self.mep_diams.get(id).and_then(|d| d.parse::<f64>().ok()).map_or(*w, |d| d / 1000.0 / FEET);
+                    let axes = if along { vec![[c, lift(*b)]] } else { vec![[[c[0] - w, c[1], top], [c[0] + w, c[1], top]], [[c[0], c[1] - w, top], [c[0], c[1] + w, top]]] };
+                    for axis in axes {
+                        segs.push(axis);
+                        seg_colors.push(look_c);
+                    }
+                }
+                if symbol_shown {
+                    let rd = symbol_look;
+                    let setting = self.elem_systems.get(id).and_then(|s| self.rise_drops.get(self.system_types.get(s)?)).map_or(if *cat == DUCTS { 0 } else { 11 }, |s| s[usize::from(rises)]);
+                    let (lines, fill) = rise_drop(setting, [pa[0], pa[1]], w * 0.5, section.map(|c| c.map(|q| [q[0], q[1]])));
+                    for l in lines {
+                        segs.push(l.map(|q| [q[0], q[1], top]));
+                        seg_colors.push(rd);
+                    }
+                    // (filled in the rise/drop style's own colour: black, whatever the system's; a
+                    // duct only where it rises)
+                    let col = self.ann.category_style(symbol_cat).map_or([0; 3], |st| st.1);
+                    for t in fill.into_iter().filter(|_| rises || *cat == PIPES) {
+                        sym_fills.push((t.map(|q| [q[0], q[1], top]), if look.halftone { halftone(col) } else { col }));
+                    }
                 }
                 if *cat == PIPES && single && !along && !self.hides(view, 0, PIPE_RISE_DROP) && vp.scale > 1e-9 {
                     let rr = 0.0015 / vp.scale / FEET;
@@ -4259,15 +4660,36 @@ impl Sheets {
             }
             // its insulation: the outline grown by its thickness, in its category's style and
             // the duct's colour (its two sides, the ends meeting the fittings' own; seen end on,
-            // all round)
-            if let (Some((ends, w)), Some((th, icat)), false) = (outline, self.insulation_of(*id), single) {
+            // all round); in a 3D view, and round a fitting, all the edges of its solid, which
+            // hides nothing
+            if let (Some((th, icat, ins)), false) = (self.insulation_of(*id), single) {
                 let ist = self.ann.category_style(icat);
-                let look_i = line_col.map(|(_, c, _)| (ist.map_or(self.ann.pen(1), |s| self.ann.model_pen(s.0, vp.scale)), c, ist.map_or(-3000010, |s| s.2)));
+                // (halftoned when the view halftones the insulations or the duct itself)
+                let light = !look.halftone && self.filter_look(view, *id, icat).halftone;
+                let look_i = line_col.map(|(_, c, _)| (ist.map_or(self.ann.pen(1), |s| self.ann.model_pen(s.0, vp.scale)), if light { halftone(c) } else { c }, ist.map_or(-3000010, |s| s.2)));
                 // (seen end on: all round, or its section grown)
-                let ring: Vec<[V3; 2]> = match section_at(th) {
-                    Some(c) => (0..4).map(|i| [c[i], c[(i + 1) % 4]]).collect(),
-                    None => {
-                        let all = around(ends, w * 0.5 + th);
+                let ring: Vec<[V3; 2]> = match (section_at(th), outline) {
+                    _ if self.hides(view, ins, icat) => Vec::new(),
+                    (Some(c), _) => (0..4).map(|i| [c[i], c[(i + 1) % 4]]).collect(),
+                    // a flexible one: its two sides and its ends
+                    // shortcut: without the rings Revit draws where it splits the curve, until how it splits it is known
+                    (None, None) if flex.is_some() => {
+                        let across = flex.iter().flat_map(|(p, _)| flex_pattern(p, half + th, 0, half * 0.1)).collect::<Vec<_>>();
+                        let ends = across.first().into_iter().chain(across.last()).copied();
+                        across.windows(2).flat_map(|w| [0, 1].map(|s| [w[0][s], w[1][s]])).chain(ends).filter_map(clip_v).map(raised).collect()
+                    }
+                    (None, None) => {
+                        let (sharp, smooth) = edges.insulation.get(&ins).map(|m| feature_edges(m)).unwrap_or_default();
+                        let turned = smooth.into_iter().filter(|(_, a, b, _)| dot(*a, nz) * dot(*b, nz) <= 0.0).map(|e| e.0);
+                        let edges = sharp.into_iter().map(|e| e.0).chain(turned).map(|e| e.map(ft));
+                        let kept = |[p, q]: [V3; 2]| match &keep_e {
+                            Some(k) => k.segment(k.coords(p), k.coords(q)).map(|(p, q)| [back(k, p), back(k, q)]),
+                            None => Some([p, q]),
+                        };
+                        edges.into_iter().filter_map(kept).map(|e| e.map(to_view)).collect()
+                    }
+                    (None, Some((ends, _))) => {
+                        let all = around(ends, half + th);
                         let n = if all.len() > 4 { all.len() } else { 2 };
                         all.into_iter().take(n).collect()
                     }
@@ -4277,10 +4699,35 @@ impl Sheets {
                     seg_colors.push(look_i);
                 }
             }
+            // the surface patterns of its materials, on its round faces turned to the viewer,
+            // under its edges
+            // shortcut: neither its flat faces nor a pattern in model units, until a sheet shows one
+            for t in mesh.iter().flat_map(|m| &m.tubes) {
+                let Some((id, col)) = t.pattern else { continue };
+                let Some(pat) = self.ann.fill_pattern(id).filter(|p| !p.is_model() && vp.scale > 1e-9) else { continue };
+                let look_p = line_col.map(|_| (self.ann.model_pen(1, vp.scale), if look.halftone { halftone(col) } else { col }, SURFACE_PATTERN));
+                for [p, q] in crate::rvt_annot::hatch_round(t.ends, t.seam, pat, (o, bx, by), vp.scale) {
+                    let mid = std::array::from_fn(|i| (p[i] + q[i]) * 0.5 - t.ends[0][i]);
+                    let ax = sub(t.ends[1], t.ends[0]);
+                    let along = dot(mid, ax) / dot(ax, ax).max(1e-12);
+                    if dot(sub(mid, ax.map(|x| x * along)), nz) <= 0.0 {
+                        continue;
+                    }
+                    let (p, q) = match &keep_e {
+                        Some(k) => {
+                            let Some((a, b)) = k.segment(k.coords(p), k.coords(q)) else { continue };
+                            (back(k, a), back(k, b))
+                        }
+                        None => (p, q),
+                    };
+                    segs.push([to_view(p), to_view(q)]);
+                    seg_colors.push(look_p);
+                }
+            }
             // its sharp edges, and its silhouette: the smooth edges between a facet turned to
             // the viewer and one turned away
-            let silhouette: Vec<([V3; 2], i64)> = smooth.iter().filter(|(_, a, b, _)| dot(*a, nz) * dot(*b, nz) <= 0.0).map(|(e, _, _, sub)| (*e, *sub)).collect();
-            for (e, sub) in list.iter().chain(silhouette.iter()).filter(|_| outline_segs.is_empty()) {
+            let silhouette: Vec<([V3; 2], i64)> = lines.1.iter().filter(|(_, a, b, _)| dot(*a, nz) * dot(*b, nz) <= 0.0).map(|(e, _, _, sub)| (*e, *sub)).collect();
+            for (e, sub) in lines.0.iter().chain(silhouette.iter()).filter(|_| outline_segs.is_empty()) {
                 let (p, q) = (ft(e[0]), ft(e[1]));
                 let (p, q) = match &keep_e {
                     Some(k) => {
@@ -4299,7 +4746,8 @@ impl Sheets {
             }
             // the lines of its family drawn in its plan (an equipment's maintenance zone…), in
             // their style, as the view's detail level and the family's parameters show them
-            if let (Some((sym, t, ints)), true) = (self.model_insts.get(id), plan_view) {
+            // (in a section, only a fitting's centre lines)
+            if let (Some((sym, t, ints)), true) = (self.model_insts.get(id), plan_view || keep_e.is_some() && !view.class.to_ascii_lowercase().contains("3d")) {
                 if let Some(&root) = self.sym_family.get(sym).and_then(|f| self.fam_roots.get(f)) {
                     let vals: HashMap<i64, bool> = self.sym_ints.get(sym).into_iter().flatten().chain(ints.iter()).filter_map(|(p, v)| Some((self.ann.doc_param(root, *p)?, *v != 0))).collect();
                     // a line drawn twice (two outlines sharing a side) is drawn once, as Revit
@@ -4311,7 +4759,7 @@ impl Sheets {
                         let (a, b) = if a <= b { (a, b) } else { (b, a) };
                         [a[0], a[1], a[2], b[0], b[1], b[2]]
                     };
-                    let dbg = std::env::var("RVT_FL_DEBUG").is_ok_and(|v| v == id.to_string());
+                    let dbg = switch("RVT_FL_DEBUG").is_some_and(|v| v == id.to_string());
                     if dbg {
                         if let Some(k) = &keep_e {
                             eprintln!("  clip orig {:?} z axis {:?} lo {:?} hi {:?}", k.orig, k.ax[2], k.lo, k.hi);
@@ -4328,8 +4776,12 @@ impl Sheets {
                             let sub = self.ann.family_line_subcategory(root, ls);
                             eprintln!("  line style {ls} -> {:?} sub {sub:?} in template {:?} hidden {:?} fev {fev:#x} vis {vis:?} shows {} z {:?}", self.ann.family_line_style(root, ls), sub.map(|c| self.views.get(&view.template).is_some_and(|t| t.hidden_cats.contains(&c))), sub.map(|c| self.hides(view, 0, c)), vis.shows(&vals), pts.iter().map(|p| (p[2] * 1000.0).round() / 1000.0).collect::<Vec<_>>());
                         }
+                        let axis = self.ann.family_line_subcategory(root, ls).filter(|c| FITTING_CENTER_LINES.contains(c));
+                        if axis.map_or(!plan_view, |c| self.hides(view, 0, c)) {
+                            continue;
+                        }
                         // flat in its frame (the lines of its elevations are not seen from above)
-                        if !vis.shows(&vals) || (fev != -1 && fev & (1 << (12 + detail)) == 0) || pts.iter().any(|p| (p[2] - pts[0][2]).abs() > 1e-6) {
+                        if !vis.shows(&vals) || (fev != -1 && fev & (1 << (12 + detail)) == 0) || axis.is_none() && pts.iter().any(|p| (p[2] - pts[0][2]).abs() > 1e-6) {
                             continue;
                         }
                         let st = self.ann.family_line_style(root, ls).or(style);
@@ -4362,7 +4814,11 @@ impl Sheets {
                                 }
                                 None => (p, q),
                             };
-                            let (a, b) = (to_view(p), to_view(q));
+                            let (mut a, mut b) = (to_view(p), to_view(q));
+                            // (a centre line is never hidden by its own fitting)
+                            if axis.is_some() {
+                                (a[2], b[2]) = (front, front);
+                            }
                             if (a[0] - b[0]).abs() + (a[1] - b[1]).abs() > 1e-4 {
                                 segs.push([a, b]);
                                 seg_colors.push(look_l);
@@ -4382,8 +4838,8 @@ impl Sheets {
                         let nsym = &typed;
                         // (only one lying flat in the plan, the view showing its category: detail
                         // items, or generic annotations, these at their size on paper; flat once
-                        // placed, exactly: a sprinkler tilted 3° on its sloped pipe shows no GHOST
-                        // symbol, FP-113)
+                        // placed, exactly: a sprinkler tilted 3° on its sloped pipe shows no plan
+                        // symbol)
                         let annotation = self.symbols.get(nsym).and_then(|ns| self.fam_cats.get(&ns.family)) == Some(&GENERIC_ANNOTATIONS);
                         let pz = t.lin(ntf.lin([0.0, 0.0, 1.0]));
                         if pz[2].abs() < (1.0 - 1e-6) * dot(pz, pz).sqrt() || self.hides(view, 0, if annotation { GENERIC_ANNOTATIONS } else { DETAIL_ITEMS }) {
@@ -4401,7 +4857,7 @@ impl Sheets {
                             [w[0], w[1], top]
                         };
                         if annotation {
-                            // (with the values its host sets: a grille's airflow "0 m3/h", AC-113)
+                            // (with the values its host sets: a grille's airflow)
                             let (hs, hr) = self.model_vals.get(id).cloned().unwrap_or_default();
                             let host = Given { strs: hs, ints: self.model_insts.get(id).map(|m| m.2.clone()).unwrap_or_default(), reals: hr };
                             let ty = Given { ints: self.model_insts.get(id).and_then(|m| self.sym_ints.get(&m.0)).cloned().unwrap_or_default(), ..Default::default() };
@@ -4418,11 +4874,11 @@ impl Sheets {
                             }
                         };
                         let look_n = look_of(self.ann.category_style(DETAIL_ITEMS).or(style));
-                        if std::env::var("RVT_FL_DEBUG").is_ok_and(|v| v == id.to_string()) {
+                        if switch("RVT_FL_DEBUG").is_some_and(|v| v == id.to_string()) {
                             eprintln!("  nested {nsym} at {o:?} shift {shift:?} strokes {} fills {} look {look_n:?} drives {:?} own {:?} host ints {:?} host elems {:?} tags {:?}", d.strokes.len(), d.fills.len(), self.inst_drives.get(ix), self.given(ix), self.model_insts.get(id).map(|m| m.2.iter().map(|(p, v)| (*p, *v, self.ann.doc_param(root, *p))).collect::<Vec<_>>()), self.elem_params.get(id), self.symbols.get(nsym).map(|s| s.tags.iter().map(|t| t.params.clone()).collect::<Vec<_>>()));
                         }
                         for (pts, sw, sc) in &d.strokes {
-                            // (an annotation in its own lines' look: a GHOST symbol's red circle;
+                            // (an annotation in its own lines' look: a sprinkler symbol's coloured circle;
                             // a detail item in the element's: a terminal's arrow in its system's colour)
                             let look_s = if annotation { Some((*sw, *sc, -3000010)) } else { look_n };
                             for w in pts.windows(2) {
@@ -4441,8 +4897,8 @@ impl Sheets {
                                 }
                             }
                         }
-                        // (an annotation shows its lines and texts, not its fills: a GHOST symbol's
-                        // solid filled region is not on Revit's prints, FP-113)
+                        // (an annotation shows its lines and texts, not its fills: a sprinkler symbol's
+                        // solid filled region is not on Revit's prints)
                         for (tris3, c) in d.fills.iter().filter(|_| !annotation) {
                             let col = look_n.map_or(*c, |l| l.1);
                             for tri in tris3 {
@@ -4458,14 +4914,38 @@ impl Sheets {
                     }
                 }
             }
+            // cut at the outline of a sketched crop: an element with nothing inside is not shown
+            // (shortcut: the section of a hatched wall is cut, not its hatch; no sheet has one)
+            if !crop_shape.is_empty() {
+                let had = segs.len() > marks.0 || sym_fills.len() > sym0;
+                let (new, colors) = (segs.split_off(marks.0), seg_colors.split_off(marks.0));
+                for ([a, b], c) in new.into_iter().zip(colors) {
+                    let at = |t: f64| -> V3 { std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t) };
+                    for (t0, t1) in inside_shape(&crop_shape, [a[0], a[1]], [b[0], b[1]]) {
+                        segs.push([at(t0), at(t1)]);
+                        seg_colors.push(c);
+                    }
+                }
+                let mid = |t: &[V3; 3]| in_shape(&crop_shape, [(t[0][0] + t[1][0] + t[2][0]) / 3.0, (t[0][1] + t[1][1] + t[2][1]) / 3.0]);
+                let (f, y) = (fill_tris.split_off(marks.2), sym_fills.split_off(sym0));
+                fill_tris.extend(f.into_iter().filter(|f| mid(&f.0)));
+                sym_fills.extend(y.into_iter().filter(|f| mid(&f.0)));
+                if had && segs.len() == marks.0 && sym_fills.len() == sym0 {
+                    drawn.remove(id);
+                    in_range.remove(id);
+                    continue;
+                }
+            }
             owners.push((*id, *cat, marks.0, segs.len(), marks.1, cuts.len(), marks.2, fill_tris.len()));
             if (segs.len(), cuts.len(), fill_tris.len(), sym_fills.len()) != (marks.0, marks.1, marks.2, sym0) {
                 inked.insert(*id);
             }
             // the faces that hide edges: the rebuilt solid, else the element's box
             // (a duct or pipe drawn as one line hides nothing)
+            // (nor does one whose surfaces the view makes transparent, or a transparent material)
             if hlr_on && tris.len() < MAX_FACES && !single {
-                let mut add = |t: [V3; 3]| match &keep_e {
+                let mut add = |t: [V3; 3], color: Option<[u8; 3]>| match &keep_e {
+                    _ if look.clear => {}
                     Some(k) => {
                         let mut poly: Vec<V3> = t.iter().map(|p| k.coords(*p)).collect();
                         for ax in 0..3 {
@@ -4483,23 +4963,31 @@ impl Sheets {
                         let v: Vec<V3> = poly.iter().map(|c| to_view(back(k, *c))).collect();
                         for i in 1..v.len() - 1 {
                             tris.push([v[0], v[i], v[i + 1]]);
+                            tri_colors.push(color);
                         }
                     }
-                    None => tris.push(t.map(to_view)),
+                    None => {
+                        tris.push(t.map(to_view));
+                        tri_colors.push(color);
+                    }
                 };
                 match mesh {
                     Some(m) => {
                         for (ti, t) in m.tri.iter().enumerate() {
-                            if !shown_at(tri_vis(m, ti), detail) {
+                            if !shown_at(tri_vis(m, ti), detail) || m.clear.iter().any(|r| (r.0..r.1).contains(&(ti as u32))) {
                                 continue;
                             }
-                            add(t.map(|i| ft(m.pos.get(i as usize).copied().unwrap_or_default().map(|x| x as f64))));
+                            add(t.map(|i| ft(m.pos.get(i as usize).copied().unwrap_or_default().map(|x| x as f64))), if view.shaded() { self.face_material(*id, *cat, m, ti).map(|c| c.0) } else { None });
                         }
                         // the element's section at the cut plane, drawn heavier
                         let cut_e = keep_e.as_ref().filter(|_| cut_z.is_some()).map(|k| if dot(k.ax[2], nz) > 0.0 { k.hi[2] } else { k.lo[2] }).filter(|z| z.is_finite());
                         if let (Some(k), Some(z)) = (keep_e.as_ref(), cut_e) {
                             let first = cuts.len();
-                            if !NOT_CUT.contains(cat) && cuts.len() < max_segments {
+                            let mut section: Vec<[P2; 2]> = Vec::new();
+                            // shortcut: an MEP family across a section's plane keeps the outline of what
+                            // is behind it, not its whole one, until what Revit shows of it is known
+                            let uncut = ABOVE_CUT.contains(cat);
+                            if !NOT_CUT.contains(cat) && (!uncut || (!plan_view && outline_segs.is_empty())) {
                                 for t in &m.tri {
                                     let c = t.map(|i| k.coords(ft(m.pos.get(i as usize).copied().unwrap_or_default().map(|x| x as f64))));
                                     let mut pts: Vec<V3> = Vec::new();
@@ -4511,10 +4999,19 @@ impl Sheets {
                                         }
                                     }
                                     if pts.len() == 2 {
+                                        if m.cut_fill.is_some() && !uncut && !view.mep {
+                                            let q = [to_view(back(k, pts[0])), to_view(back(k, pts[1]))];
+                                            section.push(q.map(|q| [q[0], q[1]]));
+                                        }
                                         if let Some((a, b)) = k.segment(pts[0], pts[1]) {
                                             let (a, b) = (to_view(back(k, a)), to_view(back(k, b)));
-                                            if (a[0] - b[0]).abs() + (a[1] - b[1]).abs() > 1e-5 {
-                                                cuts.push([a, b]);
+                                            if (a[0] - b[0]).abs() + (a[1] - b[1]).abs() > 1e-5 && (crop_shape.is_empty() || in_shape(&crop_shape, [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5])) {
+                                                if uncut {
+                                                    segs.push([a, b]);
+                                                    seg_colors.push(line_col);
+                                                } else {
+                                                    cuts.push([a, b]);
+                                                }
                                             }
                                         }
                                     }
@@ -4526,31 +5023,33 @@ impl Sheets {
                             if (HATCHED.contains(cat) || m.cut_hatched) && cuts.len() > first {
                                 hatch_runs.push(first..cuts.len());
                             }
+                            if let (Some(c), false) = (m.cut_fill, section.is_empty()) {
+                                cut_fills.push((section, if look.halftone { halftone(c) } else { c }));
+                            }
                         }
                     }
                     // a box is not the element's shape (curtain walls, stairs, rooms…):
                     // only small ones hide what is behind them
                     None if (0..3).all(|k| hi[k] - lo[k] < SOLID_BOX) => {
                         for bt in BOX_TRIS {
-                            add(bt.map(|c| ft(corner(*lo, *hi, c))));
+                            add(bt.map(|c| ft(corner(*lo, *hi, c))), None);
                         }
                     }
                     None => {}
                 }
-            }
-            if segs.len() > max_segments {
-                break;
             }
         }
         // the view's annotations (not cut by the crop)
         // (less those hidden in the view or in its primary view)
         let mut ann = crate::rvt_annot::Drawn::default();
         let primary_hidden = self.views.get(&view.primary).map(|p| &p.hidden);
-        let hide = |e: i64| view.hidden.contains(&e) || primary_hidden.is_some_and(|h| h.contains(&e));
+        // (a filled region is a detail item)
+        let regions_hidden = self.hides(view, 0, DETAIL_ITEMS);
+        let hide = |e: i64| view.hidden.contains(&e) || primary_hidden.is_some_and(|h| h.contains(&e)) || regions_hidden && self.ann.is_region(e);
         let over = |e: i64| self.line_over(view, e);
         // a dimension is shown only when the view shows every element it measures: a grid the
         // view shows (cropped: crossing its crop, as drawn below), nothing the view hides (as
-        // Revit does on all 932 primary dimensions of the 72 dependent views: P-153, P-403)
+        // Revit does on every primary dimension of the dependent views checked)
         let plan = view.dir.is_some_and(|d| d[2].abs() > 0.99) && view.class.to_ascii_lowercase().contains("plan");
         let upright = view.dir.is_some_and(|d| d[2].abs() < 1e-6) && !view.hidden_cats.contains(&GRIDS);
         let dim_hide = |boxes: Option<([f64; 4], [f64; 4])>| {
@@ -4615,7 +5114,7 @@ impl Sheets {
         let ub = uv_box?;
         // datums (levels, grids) whose ends follow the model are cut past a cropped view's crop:
         // 1" on paper (its annotation crop's offset when smaller) and 1/128" further, as Revit
-        // draws them (P-212's annotation crop reaches 1.8" and 2.7" past it, its grid heads 1")
+        // draws them (an annotation crop reaching further past it, up to 2.7", keeps its grid heads at 1")
         let dub = match crop.filter(|_| cropped && vp.scale > 1e-9) {
             // (left, right, top, bottom offsets)
             Some(c) => {
@@ -4792,6 +5291,17 @@ impl Sheets {
         }
         // hidden lines removed: the faces in a depth buffer over the frame, then the edges
         // keep the parts in front of them
+        // what a view of an MEP discipline shows without faces: shaded, it hides nothing; with
+        // hidden lines, only others of its kind (pallets under a unit)
+        let faceless = |o: u32| view.mep && !who.get(o as usize).is_none_or(|c| ABOVE_CUT.contains(c) || MEP_OTHER.contains(c));
+        if view.shaded() {
+            let keep: Vec<bool> = tri_owner.iter().map(|o| !faceless(*o)).collect();
+            let mut k = keep.iter();
+            tris.retain(|_| k.next() == Some(&true));
+            let mut k = keep.iter();
+            tri_colors.retain(|_| k.next() == Some(&true));
+            tri_owner.retain(|o| !faceless(*o));
+        }
         let hlr = if hlr_on && !tris.is_empty() { crate::rvt_hlr::Hlr::new(ub, HLR_PIXELS) } else { None };
         let mut hlr = hlr;
         if let Some(h) = hlr.as_mut() {
@@ -4799,11 +5309,59 @@ impl Sheets {
                 h.tri_of(t[0], t[1], t[2], *o);
             }
         }
-        // ducts and pipes hidden by other ducts and pipes: drawn in the pattern of hidden lines,
-        // in their own weight and colour (Mechanical settings, "Draw MEP hidden lines": taken
-        // as on, its setting not being read)
-        let mep_dash = Some(self.ann.category_style(HIDDEN_LINES).map_or(HIDDEN_PATTERN, |s| s.2)).filter(|p| self.ann.line_pattern(*p).is_some());
+        // in a plan, what is above the cut plane (ducts, equipment, up to the top clip plane)
+        // hides nothing below it, but ducts and pipes from each other: pallets show
+        // whole under a unit and ducts. The faces for lines below the cut plane, then the same
+        // with the ducts and pipes above it.
+        let cut_of = |o: u32| cut_at.get(o as usize).copied().unwrap_or(f64::INFINITY);
         let is_mep = |o: u32| who.get(o as usize).is_some_and(|c| MEP_HIDDEN_LINES.contains(c));
+        // (the faces of a mechanical view's ducts and pipes: what else there is hides none)
+        let mut alone = None;
+        if hlr.is_some() && tri_owner.iter().any(|o| faceless(*o)) {
+            alone = crate::rvt_hlr::Hlr::new(ub, HLR_PIXELS);
+            if let Some(h) = alone.as_mut() {
+                for (t, o) in tris.iter().zip(&tri_owner).filter(|(_, o)| !faceless(**o)) {
+                    h.tri_of(t[0], t[1], t[2], *o);
+                }
+            }
+        }
+        let mut under: Option<[crate::rvt_hlr::Hlr; 2]> = None;
+        if hlr.is_some() && tris.iter().zip(&tri_owner).any(|(t, o)| t.iter().any(|p| p[2] > cut_of(*o) + 1e-6)) {
+            if let (Some(mut low), Some(mut mep)) = (crate::rvt_hlr::Hlr::new(ub, HLR_PIXELS), crate::rvt_hlr::Hlr::new(ub, HLR_PIXELS)) {
+                for (t, o) in tris.iter().zip(&tri_owner) {
+                    let c = cut_of(*o);
+                    if is_mep(*o) {
+                        mep.tri_of(t[0], t[1], t[2], *o);
+                    }
+                    let v = if t.iter().any(|p| p[2] > c) { crate::rvt_hlr::clip_poly(t, |p| c - p[2]) } else { t.to_vec() };
+                    for i in 1..v.len().max(1) - 1 {
+                        low.tri_of(v[0], v[i], v[i + 1], *o);
+                        if !is_mep(*o) {
+                            mep.tri_of(v[0], v[i], v[i + 1], *o);
+                        }
+                    }
+                }
+                under = Some([low, mep]);
+            }
+            // (a line through the cut plane: a part on each side)
+            for i in 0..segs.len() {
+                let ([a, b], c) = (segs[i], cut_of(seg_owner[i]));
+                if (a[2] - c) * (b[2] - c) < 0.0 && c.is_finite() {
+                    let t = (c - a[2]) / (b[2] - a[2]);
+                    let q: V3 = std::array::from_fn(|j| a[j] + (b[j] - a[j]) * t);
+                    segs[i] = [a, q];
+                    segs.push([q, b]);
+                    seg_colors.push(seg_colors[i]);
+                    seg_owner.push(seg_owner[i]);
+                }
+            }
+        }
+        // ducts and pipes hidden by other ducts and pipes: drawn in the pattern of hidden lines,
+        // in their own weight and colour (Mechanical settings, "Draw MEP hidden lines": the
+        // pattern of its line style, else of hidden lines); a 3D view never draws them
+        let mep_dash = (!view.class.to_ascii_lowercase().contains("3d") && self.mep_hidden.is_none_or(|h| h.draw)).then_some(self.mep_hidden.and_then(|h| self.ann.category_style(h.style)).or(self.ann.category_style(HIDDEN_LINES)).map_or(HIDDEN_PATTERN, |s| s.2)).filter(|p| self.ann.line_pattern(*p).is_some());
+        // (nor a view with shadows)
+        let mep_dash = mep_dash.filter(|_| !view.shadows);
         // the faces of each element (for what it hides of itself)
         let mut faces_of: HashMap<u32, Vec<usize>> = HashMap::default();
         if mep_dash.is_some() {
@@ -4814,15 +5372,74 @@ impl Sheets {
             }
         }
         let mut own_bufs: HashMap<u32, Option<crate::rvt_hlr::Hlr>> = HashMap::default();
+        // the gap left in a line outside what hides it, unless that is insulated (pipes
+        // stop 0.5 mm short of a valve, not of a duct in its insulation)
+        let gap = self.mep_hidden.map_or(0.0, |h| h.outside) / k.max(1e-9);
+        let bare = |p: Option<u32>| p.and_then(|o| who_id.get(o as usize)).is_some_and(|id| self.insulation_of(*id).is_none());
+        // (nor a line that runs into the solid hiding it: pipes meet their couplings)
+        let enters = |p: Option<u32>, at: V3| p.and_then(|o| faces_of.get(&o)).is_some_and(|ks| ks.iter().any(|&k| face_behind(&tris[k], at)));
         let tol = hlr.as_ref().map_or(0.0, |h| 0.02 + h.pixel() * 0.25);
         let mut shown = 0usize;
-        // the dashed pieces by look, drawn once gathered: a line made of several pieces (an
-        // edge split where faces meet, hidden in places) keeps one pattern along it
-        let mut dashed: std::collections::BTreeMap<(u64, [u8; 3], i64), Vec<(P2, P2)>> = std::collections::BTreeMap::new();
+        // the dashed pieces by element and look, drawn once gathered: an edge split where faces
+        // meet is one line, whose pattern is fitted to each of its parts seen
+        let mut dashed: std::collections::BTreeMap<(u32, u64, [u8; 3], i64), Vec<(P2, P2)>> = std::collections::BTreeMap::new();
+        // RVT_OWNERS=<directory>: what each element of the view draws, <sheet>_<view>.txt (feet on
+        // paper): its frame, "S" each edge with who hides it every 0.5 mm, "P" its pieces drawn
+        let mut dump = std::env::var_os("RVT_OWNERS").map(|_| {
+            format!("V {} o {o:?} bx {bx:?} by {by:?} nz {nz:?} off {:?} c {cu} {cv} k {k} ub {ub:?} keep {:?} detail {detail}\n", vp.view, vp.offset, keep.map(|c| (c.orig, c.ax, c.lo, c.hi)))
+        });
         for ((s, look), o) in segs.iter().zip(&seg_colors).zip(&seg_owner) {
-            let parts: Vec<(V3, V3, bool)> = match (&hlr, mep_dash) {
-                (Some(h), Some(_)) if is_mep(*o) => {
+            let hlr = match &under {
+                _ if alone.is_some() && is_mep(*o) => alone.as_ref(),
+                Some([low, mep]) if (s[0][2] + s[1][2]) * 0.5 <= cut_of(*o) => Some(if is_mep(*o) { mep } else { low }),
+                _ => hlr.as_ref(),
+            };
+            let parts: Vec<(V3, V3, bool)> = match (hlr, mep_dash) {
+                // (what is hidden of a surface pattern is not dashed)
+                (Some(h), Some(_)) if is_mep(*o) && look.is_none_or(|l| l.2 != SURFACE_PATTERN) => {
                     let mut parts = h.parts(s[0], s[1], tol, *o, &is_mep);
+                    let len = (s[1][0] - s[0][0]).hypot(s[1][1] - s[0][1]);
+                    for i in 1..parts.len() {
+                        let (p, q) = (parts[i - 1], parts[i]);
+                        if p.2 == q.2 || p.1 != q.0 || len < 1e-9 {
+                            continue;
+                        }
+                        // the buffer hides a line from about a pixel inside the edge of what
+                        // hides it; then the gap, on the side seen
+                        let out = if q.2 { -1.0 } else { 1.0 };
+                        let at = |d: f64| -> V3 { std::array::from_fn(|j| p.1[j] + (s[1][j] - s[0][j]) * d / len) };
+                        let hider = h.hider(at(-out * h.pixel()), tol);
+                        let edge = out * h.pixel();
+                        let (hid, seen) = (at(edge), at(edge + if bare(hider) && !enters(hider, at(-out * 3.0 * h.pixel())) { out * gap } else { 0.0 }));
+                        (parts[i - 1].1, parts[i].0) = if q.2 { (seen, hid) } else { (hid, seen) };
+                    }
+                    // under a round duct or pipe, its pattern starts again at the middle: two faces
+                    // (a hair is left out, so that the pieces are not joined again)
+                    let mut i = 0;
+                    while i < parts.len() {
+                        let (a, b, hidden) = parts[i];
+                        i += 1;
+                        let axis = if hidden { h.hider(std::array::from_fn(|j| (a[j] + b[j]) * 0.5), tol) } else { None }
+                            .and_then(|o| who_id.get(o as usize))
+                            .filter(|id| !self.duct_sections.contains_key(id) || self.mep_size_texts.get(id).is_some_and(|t| t.contains(['ø', 'Ø', '⌀'])))
+                            .and_then(|id| self.mep_lines.get(id));
+                        let Some(axis) = axis else { continue };
+                        let (p, q) = (to_view(axis.0), to_view(axis.1));
+                        let (d, e) = ([b[0] - a[0], b[1] - a[1]], [q[0] - p[0], q[1] - p[1]]);
+                        let det = d[0] * e[1] - d[1] * e[0];
+                        let t = ((p[0] - a[0]) * e[1] - (p[1] - a[1]) * e[0]) / det;
+                        let l = d[0].hypot(d[1]);
+                        let hair = 3e-6 / k / l;
+                        if det.abs() > 0.02 * l * e[0].hypot(e[1]) && t > hair && t < 1.0 - 2.0 * hair {
+                            let at = |t: f64| -> V3 { std::array::from_fn(|j| a[j] + (b[j] - a[j]) * t) };
+                            parts[i - 1].1 = at(t);
+                            parts.insert(i, (at(t + hair), b, true));
+                            i += 1;
+                        }
+                    }
+                    // (a part shorter than what was taken from it: gone)
+                    let dir = [s[1][0] - s[0][0], s[1][1] - s[0][1]];
+                    parts.retain(|p| (p.1[0] - p.0[0]) * dir[0] + (p.1[1] - p.0[1]) * dir[1] > 0.0 || p.0 == p.1);
                     // what another hides is drawn only where the element would show it
                     if parts.iter().any(|p| p.2) {
                         let own = own_bufs.entry(*o).or_insert_with(|| {
@@ -4848,6 +5465,21 @@ impl Sheets {
                 (Some(h), _) => h.visible(s[0], s[1], tol).into_iter().map(|(a, b)| (a, b, false)).collect(),
                 (None, _) => vec![(s[0], s[1], false)],
             };
+            if let Some(d) = dump.as_mut() {
+                use std::fmt::Write;
+                let (a, b) = (to_paper([s[0][0], s[0][1]]), to_paper([s[1][0], s[1][1]]));
+                let n = (((b[0] - a[0]).hypot(b[1] - a[1]) * FEET / 0.0005) as usize).clamp(1, 4000);
+                let by: Vec<i64> = (0..=n).map(|i| { let t = i as f64 / n as f64; hlr.map_or(0, |h| h.hider(std::array::from_fn(|k| s[0][k] + (s[1][k] - s[0][k]) * t), tol).map_or(0, |w| who_id.get(w as usize).copied().unwrap_or(-1))) }).collect();
+                let mut runs: Vec<(i64, usize)> = Vec::new();
+                for b in by { match runs.last_mut() { Some(r) if r.0 == b => r.1 += 1, _ => runs.push((b, 1)) } }
+                let _ = writeln!(d, "S {} {} {:.6} {:.6} {:.6} {:.6} {:.3} {:.3} {:?} {}", who_id.get(*o as usize).copied().unwrap_or(0), who.get(*o as usize).copied().unwrap_or(0), a[0], a[1], b[0], b[1], s[0][2], s[1][2], look.map(|l| (l.0 * FEET * 1000.0, l.1, l.2)), runs.iter().map(|r| format!("{}*{}", r.0, r.1)).collect::<Vec<_>>().join(","));
+                for (a, b, h) in &parts {
+                    if let Some((a, b)) = clip([a[0], a[1]], [b[0], b[1]], ub) {
+                        let (a, b) = (to_paper(a), to_paper(b));
+                        let _ = writeln!(d, "P {:.6} {:.6} {:.6} {:.6} {}", a[0], a[1], b[0], b[1], *h as u8);
+                    }
+                }
+            }
             for (a, b, hidden) in parts {
                 if let Some((a, b)) = clip([a[0], a[1]], [b[0], b[1]], ub) {
                     let (a, b) = (to_paper(a), to_paper(b));
@@ -4859,7 +5491,7 @@ impl Sheets {
                     };
                     match &look {
                         Some((w, c, pat)) => match self.ann.line_pattern(*pat) {
-                            Some(_) => dashed.entry((w.to_bits(), *c, *pat)).or_default().push((a, b)),
+                            Some(_) => dashed.entry((*o, w.to_bits(), *c, *pat)).or_default().push((a, b)),
                             None => out.strokes.push(Stroke2d { pts: vec![[m(a[0]), m(a[1])], [m(b[0]), m(b[1])]], width: m(*w), color: *c }),
                         },
                         None => out.fine.push([[m(a[0]), m(a[1])], [m(b[0]), m(b[1])]]),
@@ -4868,10 +5500,17 @@ impl Sheets {
                 }
             }
         }
-        for ((w, c, pat), pieces) in dashed {
+        if let (Some(mut d), Some(dir)) = (dump, std::env::var_os("RVT_OWNERS")) {
+            for (r, id) in cuts.iter().zip(owners.iter().flat_map(|w| std::iter::repeat_n(w.0, w.5 - w.4))) {
+                let (a, b) = (to_paper([r[0][0], r[0][1]]), to_paper([r[1][0], r[1][1]]));
+                d += &format!("C {id} {:.6} {:.6} {:.6} {:.6}\n", a[0], a[1], b[0], b[1]);
+            }
+            let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{}_{}.txt", vp.owner, vp.view)), d);
+        }
+        for ((_, w, c, pat), pieces) in dashed {
             let Some(dash) = self.ann.line_pattern(pat) else { continue };
-            for (line, phase) in chains(collinear_runs(pieces)) {
-                for piece in crate::rvt_annot::dashes(&line, dash, phase) {
+            for line in chains(collinear_runs(pieces)) {
+                for piece in crate::rvt_annot::patterned(&line, dash) {
                     out.strokes.push(Stroke2d { pts: piece.iter().map(|q| [m(q[0]), m(q[1])]).collect(), width: m(f64::from_bits(w)), color: c });
                 }
             }
@@ -4891,13 +5530,55 @@ impl Sheets {
             let (a, b) = (to_paper([ub[0], ub[1]]), to_paper([ub[2], ub[3]]));
             [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])]
         };
+        // (the lines laid out from the model's origin, wherever the view stands on the sheet)
+        let origin = to_paper({ let o = to_view([0.0; 3]); [o[0], o[1]] });
+        if view.shaded() {
+            let mut last: Option<Fill2d> = None;
+            // (brighter the higher the sun stands over the model: a plan's or an elevation's at
+            // 0.58, an isometric view's at 0.80)
+            let height = SUN[0] * bx[2] + SUN[1] * by[2] + SUN[2] * nz[2];
+            let ambient = 0.2 + 0.00335 * view.sun as f64 + 0.41 * (height - 0.577);
+            for i in crate::rvt_hlr::painted(&tris, ub, SHADE_PIXELS) {
+                let t = &tris[i];
+                let (a, b) = (sub(t[1], t[0]), sub(t[2], t[0]));
+                let n = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+                let l = dot(n, n).sqrt().max(1e-12) * if n[2] < 0.0 { -1.0 } else { 1.0 };
+                let color = if view.surfaces == FLAT { tri_colors[i].unwrap_or(NO_MATERIAL) } else { shade(tri_colors[i].unwrap_or(NO_MATERIAL), n.map(|x| x / l), ambient) };
+                let mut poly = t.to_vec();
+                for (i, side, by) in [(0, 1.0, ub[0]), (0, -1.0, ub[2]), (1, 1.0, ub[1]), (1, -1.0, ub[3])] {
+                    poly = crate::rvt_hlr::clip_poly(&poly, |q| (q[i] - by) * side);
+                }
+                let p: Vec<[f32; 2]> = poly.iter().map(|q| to_paper([q[0], q[1]])).map(|q| [m(q[0]), m(q[1])]).collect();
+                let ts = (1..p.len().max(1) - 1).map(|i| [p[0], p[i], p[i + 1]]);
+                match last.as_mut().filter(|f| f.color == color) {
+                    Some(f) => f.tris.extend(ts),
+                    None => out.fills.extend(last.replace(Fill2d { tris: ts.collect(), color, under: None })),
+                }
+            }
+            out.fills.extend(last);
+        }
+        for (edges, color) in &cut_fills {
+            let mut tris: Vec<[[f32; 2]; 3]> = Vec::new();
+            let edges: Vec<[P2; 2]> = edges.iter().map(|e| e.map(to_paper)).collect();
+            for t in crate::rvt_annot::fill(&edges) {
+                let mut poly: Vec<V3> = t.iter().map(|q| [q[0], q[1], 0.0]).collect();
+                for (i, side, by) in [(0, 1.0, pb[0]), (0, -1.0, pb[2]), (1, 1.0, pb[1]), (1, -1.0, pb[3])] {
+                    poly = crate::rvt_hlr::clip_poly(&poly, |q| (q[i] - by) * side);
+                }
+                let p: Vec<[f32; 2]> = poly.iter().map(|q| [m(q[0]), m(q[1])]).collect();
+                tris.extend((1..p.len().max(1) - 1).map(|i| [p[0], p[i], p[i + 1]]));
+            }
+            if !tris.is_empty() {
+                out.fills.push(Fill2d { tris, color: *color, under: None });
+            }
+        }
         for (t, pat, col, fw) in &fill_tris {
             let p: Vec<P2> = t.iter().map(|q| to_paper([q[0], q[1]])).collect();
             match self.ann.pattern_lines(*pat, k) {
                 Some(lines) if !lines.is_empty() => {
                     let edges = [[p[0], p[1]], [p[1], p[2]], [p[2], p[0]]];
                     for (angle, gap) in lines {
-                        for (a, b) in hatch_at(&edges, gap.max(0.0015), angle) {
+                        for (a, b) in hatch_at(&edges, gap.max(0.0015), angle, origin) {
                             if let Some((a, b)) = clip(a, b, pb) {
                                 out.strokes.push(Stroke2d { pts: vec![[m(a[0]), m(a[1])], [m(b[0]), m(b[1])]], width: m(*fw), color: *col });
                             }
@@ -4909,8 +5590,15 @@ impl Sheets {
             }
         }
         for (t, col) in &sym_fills {
-            let p: Vec<P2> = t.iter().map(|q| to_paper([q[0], q[1]])).collect();
-            out.fills.push(Fill2d { tris: vec![[[m(p[0][0]), m(p[0][1])], [m(p[1][0]), m(p[1][1])], [m(p[2][0]), m(p[2][1])]]], color: *col, under: None });
+            // (within the crop)
+            let mut poly = t.to_vec();
+            for (i, side, by) in [(0, 1.0, ub[0]), (0, -1.0, ub[2]), (1, 1.0, ub[1]), (1, -1.0, ub[3])] {
+                poly = crate::rvt_hlr::clip_poly(&poly, |q| (q[i] - by) * side);
+            }
+            let p: Vec<[f32; 2]> = poly.iter().map(|q| to_paper([q[0], q[1]])).map(|q| [m(q[0]), m(q[1])]).collect();
+            if p.len() >= 3 {
+                out.fills.push(Fill2d { tris: (1..p.len() - 1).map(|i| [p[0], p[i], p[i + 1]]).collect(), color: *col, under: None });
+            }
         }
         // cut lines: on the front plane, never hidden
         let cut_w = m(CUT_PEN);
@@ -4928,6 +5616,7 @@ impl Sheets {
         // model → paper, for the view's texts and tags
         let mp = Trf::new([k * bx[0], k * by[0], 0.0, k * bx[1], k * by[1], 0.0, k * bx[2], k * by[2], 0.0], [vp.offset[0] - k * (dot(o, bx) + cu), vp.offset[1] - k * (dot(o, by) + cv), 0.0]);
         // the texts of the annotations nested in the model families it shows
+        let nested0 = out.texts.len();
         for (nsym, tf, ng) in &nested_notes {
             let Some(ns) = self.symbols.get(nsym) else { continue };
             let at = mp.after(tf);
@@ -4948,6 +5637,40 @@ impl Sheets {
                 push_text(out, t, Some(&at), 1.0, t.join(&vals), self.look(t));
             }
         }
+        // (cut letter by letter by the crop, as the model is: a word across its edge loses
+        // its first letter in Revit)
+        if cropped {
+            let (a, b) = (to_paper([ub[0], ub[1]]), to_paper([ub[2], ub[3]]));
+            let r = [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])].map(|v| (v * FEET) as f32);
+            for t in &mut out.texts[nested0..] {
+                if t.text.contains('\n') {
+                    continue;
+                }
+                let width = |s: &str| sw_format::row_width(s, t.font_size(), t.bold, t.italic, &t.font) * sw_format::ROW_UNIT;
+                let w = width(&t.text);
+                let start = [t.pos[0] - t.dir[0] * w * t.halign as f32 * 0.5, t.pos[1] - t.dir[1] * w * t.halign as f32 * 0.5];
+                // each letter kept when its middle is inside
+                let mut x = 0.0;
+                let keep: Vec<(char, f32)> = t
+                    .text
+                    .chars()
+                    .filter_map(|c| {
+                        let cw = width(&c.to_string());
+                        let m = x + cw * 0.5;
+                        let at = x;
+                        x += cw;
+                        let p = [start[0] + t.dir[0] * m, start[1] + t.dir[1] * m];
+                        (p[0] >= r[0] && p[0] <= r[2] && p[1] >= r[1] && p[1] <= r[3]).then_some((c, at))
+                    })
+                    .collect();
+                if keep.len() < t.text.chars().count() {
+                    let first = keep.first().map_or(0.0, |k| k.1);
+                    t.text = keep.iter().map(|k| k.0).collect();
+                    t.pos = [start[0] + t.dir[0] * first, start[1] + t.dir[1] * first];
+                    t.halign = 0;
+                }
+            }
+        }
         // pictures placed in the view, at the view's scale
         for &(_, isym, c, base, w, h, front) in self.view_images.iter().filter(|i| mine(i.0)) {
             let Some((img, _, _)) = self.image(isym) else { continue };
@@ -4963,8 +5686,13 @@ impl Sheets {
             if !inside([mp.apply(t.orig)[0], mp.apply(t.orig)[1]]) {
                 continue;
             }
+            let (s0, t0) = (out.strokes.len(), out.texts.len());
             push_text(out, t, Some(&mp), 1.0, t.text.clone(), self.look(t));
             self.put_text_marks(out, t, &mp);
+            if let Some(o) = self.line_over(view, t.id) {
+                out.strokes[s0..].iter_mut().for_each(|s| s.color = o.tone(s.color));
+                out.texts[t0..].iter_mut().for_each(|t| t.color = o.tone(t.color));
+            }
         }
         self.put_color_legends(out, vp.view, view, &mp);
         self.put_color_fills(out, vp.view, view, &mp, f0);
@@ -4992,14 +5720,21 @@ impl Sheets {
             let pl = at.after(&Trf::new([if flip.0 { -1.0 } else { 1.0 }, 0.0, 0.0, 0.0, if flip.1 { -1.0 } else { 1.0 }, 0.0, 0.0, 0.0, 1.0], [0.0; 3]));
             // the drawing flips, its texts stay in place and readable
             // (in its own graphics in the view, when it has any)
-            let (s0, f0) = (out.strokes.len(), out.fills.len());
+            let (s0, f0, t0) = (out.strokes.len(), out.fills.len(), out.texts.len());
+            let own = self.inst_ids.get(k).and_then(|id| self.line_over(view, *id));
             self.put_symbol(out, sy, &pl, self.inst_ints.get(k));
-            if let Some(o) = self.inst_ids.get(k).and_then(|id| self.line_over(view, *id)) {
+            // (detail components weigh as the model's lines do, at the view's scale)
+            if self.fam_cats.get(&sy.family) == Some(&DETAIL_ITEMS) {
                 for st in &mut out.strokes[s0..] {
-                    st.color = o.color.unwrap_or(st.color);
+                    st.width = m(self.ann.model_width(st.width as f64 / FEET, vp.scale));
+                }
+            }
+            if let Some(o) = own {
+                for st in &mut out.strokes[s0..] {
+                    st.color = o.line(st.color);
                 }
                 for f in &mut out.fills[f0..] {
-                    f.color = o.fill.unwrap_or(f.color);
+                    f.color = o.filled(f.color);
                 }
             }
             for t in &sy.texts {
@@ -5022,6 +5757,9 @@ impl Sheets {
                     .collect();
                 push_text(out, t, Some(&at), 1.0, t.join(&vals), self.look(t));
             }
+            if let Some(o) = own {
+                out.texts[t0..].iter_mut().for_each(|t| t.color = o.tone(t.color));
+            }
         }
         // grids, in plan views: their line cut to the view, their bubble at each end
         for g in self.grids.iter().filter(|g| self.grid_shown(view, &keep, g)) {
@@ -5032,7 +5770,7 @@ impl Sheets {
                 eprintln!("GRID view {} {} {:?}: free {fa:?} bubble {fb:?} 2d {two:?} crosses crop {} annotation crop {} (crop {ub:?} annotation {dub:?})", vp.view, g.id, g.name, clip(fa, fb, ub).is_some(), clip(fa, fb, dub).is_some());
             }
             // (shown when it crosses the crop itself, its model ends then reaching past it; with
-            // both ends set in 2D for the view, when it crosses the annotation crop: C2 on P-153)
+            // both ends set in 2D for the view, when it crosses the annotation crop)
             if clip(fa, fb, if two.0 && two.1 { dub } else { ub }).is_none() {
                 continue;
             }
@@ -5047,7 +5785,7 @@ impl Sheets {
             }
             let (ux, uy) = (dx / len, dy / len);
             // the elbows the view gives its heads (a head moved aside so that it does not
-            // overlap the next: P-153 C and C2): the line leaves the grid where the elbow starts,
+            // overlap the next): the line leaves the grid where the elbow starts,
             // turns, and the head stands at its other end
             let rec = self.datum_recs.get(&(vp.view, g.id)).or_else(|| self.datum_recs.get(&(view.primary, g.id))).copied();
             let elbow = |i: usize| rec.and_then(|r| r.elbows[i]).map(|e| e.map(|v| to_paper(proj(v))));
@@ -5058,7 +5796,8 @@ impl Sheets {
             line.extend(elbow(1).map_or(vec![q], |e| e.to_vec()));
             let (p, q) = (line[0], line[line.len() - 1]);
             // in the line style of its type (pen, colour, pattern), else a black dash-dot
-            let styled = self.grid_lines.get(&g.attr).and_then(|c| self.ann.category_line(*c, &line));
+            // (its pattern laid anew on each side of an elbow)
+            let styled = self.grid_lines.get(&g.attr).and_then(|c| line.windows(2).map(|s| self.ann.category_line(*c, s)).collect::<Option<Vec<_>>>()).map(|v| v.concat());
             let pieces = styled.unwrap_or_else(|| {
                 let mut v = Vec::new();
                 for s in line.windows(2) {
@@ -5128,14 +5867,19 @@ impl Sheets {
             };
             let cut = |e: (f64, bool, i64)| if e.1 { e } else { (e.0.clamp(dub[1], dub[3]), e.1, e.2) };
             let (f, b) = (cut(f), cut(b));
-            let (lo, hi) = if f.0 <= b.0 { (f, b) } else { (b, f) };
+            // (the elbows the view gives its heads, as in a plan)
+            let elbow = |i: usize| rec.and_then(|r| r.elbows[i]).map(|e| e.map(|v| to_paper(proj(v))));
+            let (lo, hi, el, eh) = if f.0 <= b.0 { (f, b, elbow(0), elbow(1)) } else { (b, f, elbow(1), elbow(0)) };
             let (p, q) = (to_paper([fa[0], lo.0]), to_paper([fa[0], hi.0]));
             let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
             let len = (dx * dx + dy * dy).sqrt();
             if len < 1e-6 {
                 continue;
             }
-            let styled = self.grid_lines.get(&g.attr).and_then(|c| self.ann.category_line(*c, &[p, q])).unwrap_or_else(|| vec![(vec![p, q], self.ann.pen(1), [0; 3])]);
+            let mut line = el.map_or(vec![p], |e| vec![e[2], e[1], e[0]]);
+            line.extend(eh.map_or(vec![q], |e| e.to_vec()));
+            let (p, q) = (line[0], line[line.len() - 1]);
+            let styled = self.grid_lines.get(&g.attr).and_then(|c| line.windows(2).map(|s| self.ann.category_line(*c, s)).collect::<Option<Vec<_>>>()).map_or_else(|| vec![(line.clone(), self.ann.pen(1), [0; 3])], |v| v.concat());
             for (pts, w, c) in styled {
                 out.strokes.push(Stroke2d { pts: pts.iter().map(|q| [m(q[0]), m(q[1])]).collect(), width: m(w), color: c });
             }
@@ -5215,30 +5959,22 @@ impl Sheets {
                 continue;
             }
             let q = to_paper([u1, a[1]]);
-            // the elbows the view gives its heads (P-402): the line leaves the level where the
+            // the elbows the view gives its heads: the line leaves the level where the
             // elbow starts, turns, and the head stands at its other end
             let rec = self.datum_recs.get(&(vp.view, *id)).or_else(|| self.datum_recs.get(&(view.primary, *id))).copied();
             let elbow = |i: usize| rec.and_then(|r| r.elbows[i]).map(|e| e.map(|v| to_paper(proj(v))));
             let (hf, hb) = (elbow(0).map_or(to_paper([uf, a[1]]), |e| e[2]), elbow(1).map_or(to_paper([ubb, a[1]]), |e| e[2]));
-            // (from its left end, the dashes starting there)
             let mut line = match elbow(0) {
                 Some(e) => vec![e[2], e[1], e[0]],
                 None => vec![hf],
             };
             line.extend(elbow(1).map_or(vec![hb], |e| e.to_vec()));
-            if ubb < uf {
-                line.reverse();
-            }
-            let w = m(self.ann.pen(1));
-            let (dash, gap) = (0.04, 0.02);
+            // (in the line style of its type, each side of an elbow on its own, as a grid's)
+            let cat = self.level_types.get(id).and_then(|t| self.grid_lines.get(t));
             for s in line.windows(2) {
-                let (sx, sy) = (s[1][0] - s[0][0], s[1][1] - s[0][1]);
-                let sl = sx.hypot(sy);
-                let mut t = 0.0;
-                while t < sl {
-                    let e = (t + dash).min(sl);
-                    out.strokes.push(Stroke2d { pts: vec![[m(s[0][0] + sx / sl * t), m(s[0][1] + sy / sl * t)], [m(s[0][0] + sx / sl * e), m(s[0][1] + sy / sl * e)]], width: w, color: [0; 3] });
-                    t = e + gap;
+                let pieces = cat.and_then(|c| self.ann.category_line(*c, s)).unwrap_or_else(|| vec![(s.to_vec(), self.ann.pen(1), [0; 3])]);
+                for (pts, w, c) in pieces {
+                    out.strokes.push(Stroke2d { pts: pts.iter().map(|q| [m(q[0]), m(q[1])]).collect(), width: m(w), color: c });
                 }
             }
             let head = self.level_types.get(id).and_then(|t| self.level_heads.get(t)).and_then(|h| self.symbols.get(h));
@@ -5266,12 +6002,12 @@ impl Sheets {
                 }
             }
         }
-        let tag_debug = std::env::var_os("TAG_DEBUG").is_some();
+        let tag_debug = switch("TAG_DEBUG").is_some();
         for tg in self.ann.tags.iter().filter(|t| mine(t.owner) && !view.hidden.contains(&t.id)) {
             // a tag of a model element the view hides, or out of its range, is not shown either
             // (one within its range keeps its tag, drawn or not: above the cut plane)
-            // (nor, in a plan, one of a fixture or a component the view draws nothing of: P-403's
-            // flush valves "R 04" and mirrors "MI 01"; a duct's or pipe's kept, as one seen end on
+            // (nor, in a plan, one of a fixture or a component the view draws nothing of: flush
+            // valves, mirrors; a duct's or pipe's kept, as one seen end on
             // or past the cut plane may draw nothing and keep its tag)
             let blank = plan_view && drawn.contains(&tg.target) && !inked.contains(&tg.target) && !model_cats.get(&tg.target).is_some_and(|c| ABOVE_CUT.contains(c));
             if model_cats.contains_key(&tg.target) && (!in_range.contains(&tg.target) || blank) {
@@ -5281,8 +6017,8 @@ impl Sheets {
                 }
                 continue;
             }
-            // a tag of an element on a workset the view hides is not shown (AC-293's "ZF13": areas
-            // on MF_Air_Conditioning, the tags on the view's own workset)
+            // a tag of an element on a workset the view hides is not shown (areas on a
+            // hidden workset, their tags on the view's own workset)
             let base = self.views.get(&view.primary).filter(|_| view.primary > 0).unwrap_or(view);
             if self.elem_ws.get(&tg.target).is_some_and(|w| view.hidden_ws.contains(w) || base.hidden_ws.contains(w)) {
                 if tag_debug {
@@ -5291,8 +6027,8 @@ impl Sheets {
                 continue;
             }
             // a tag of a duct's or pipe's insulation: shown with its insulation (its category
-            // shown, its duct or pipe in the view's range: "SOUFFLAGE DEPUIS CTA 02" not on
-            // AC-213)
+            // shown, its duct or pipe in the view's range: else its tag
+            // is not shown)
             if let Some(&(_, _, icat)) = self.insulations.iter().find(|i| i.0 == tg.target) {
                 let host = self.elem_links.get(&tg.target).into_iter().flatten().find(|h| self.mep_lines.contains_key(h));
                 if self.hides(view, tg.target, icat) || host.is_some_and(|h| self.hides(view, *h, model_cats.get(h).copied().unwrap_or(0)) || (model_cats.contains_key(h) && !in_range.contains(h))) {
@@ -5317,7 +6053,7 @@ impl Sheets {
             }
             let h = mp.apply(tg.head);
             // a tag whose leader folds onto its head sits on its duct or pipe: not shown where
-            // the view's crop cuts that away, though inside the annotation crop (AC-154's)
+            // the view's crop cuts that away, though inside the annotation crop)
             let folded = tg.leader.is_some_and(|(e, f)| e == [0.0; 2] && f == [0.0; 2]);
             if !inside([h[0], h[1]]) || (folded && !in_model_crop([h[0], h[1]])) {
                 if tag_debug {
@@ -5327,7 +6063,7 @@ impl Sheets {
             }
             // a tag of a family turned with its component follows the tagged duct or pipe,
             // kept readable (a tag with a leader stays as placed, unless its leader is folded
-            // onto its head along a duct or pipe running in the view's plane: AC-153's, AC-211's)
+            // onto its head along a duct or pipe running in the view's plane)
             let angle = match self.mep_dirs.get(&tg.target).filter(|_| self.turning_tags.contains(&sy.family) && (tg.leader.is_none() || folded)) {
                 Some(d) => {
                     let p = mp.lin(*d);
@@ -5337,8 +6073,8 @@ impl Sheets {
                     } else if a <= -std::f64::consts::FRAC_PI_2 + 1e-6 {
                         a += std::f64::consts::PI;
                     }
-                    // (one within half a degree of the vertical reads upwards, as Revit's: AC-253's
-                    // "AE - Ø250"; AC-254's a degree off reads downwards)
+                    // (one within half a degree of the vertical reads upwards, as Revit's;
+                    // one a degree off reads downwards)
                     if (a.abs() - std::f64::consts::FRAC_PI_2).abs() < 0.5f64.to_radians() {
                         a = std::f64::consts::FRAC_PI_2;
                     }
@@ -5386,13 +6122,13 @@ impl Sheets {
                 let vals: Vec<(usize, String)> = t.params.iter().enumerate().filter_map(|(i, (p, pre, suf, _))| {
                     // a keynote shows its key; the others the tagged element's values
                     let computed = match *p {
-                        // the key's last part, as numbered on the sheet ("AC-251.02" -> "2")
+                        // the key's last part, as numbered on the sheet ("KEY.02" -> "2")
                         // numbered by sheet once all its keynotes are known (see `number_keys`)
                         KEYNOTE_NUMBER => self.ann.keys.get(&tg.id).map(|k| format!("{KEY_MARK}{:020}{KEY_MARK}{k}", tg.id)),
                         SYSTEM_ABBREVIATION => self.elem_systems.get(&tg.target).and_then(|sy| self.system_types.get(sy)).and_then(|ty| self.system_abbr.get(ty)).cloned(),
-                        // written as the project writes duct sizes ("1 300x700", "Ø355")
+                        // written as the project writes duct sizes ("1 000x500", "Ø100")
                         // (in a section, a rectangular duct running across it level reads its
-                        // height first: AC-404's "AR - 300x550", AC-406's "AR - 450x700")
+                        // height first: "200x400" for one 400 wide and 200 high)
                         MEP_SIZE => {
                             let across = match (view.dir, self.mep_dirs.get(&tg.target), self.mep_sizes.get(&tg.target)) {
                                 (Some(v), Some(d), Some((_, Some(_)))) => v[2].abs() < 1e-6 && d[2].abs() < 0.5 && (d[0] * v[0] + d[1] * v[1]).abs() < 0.5,
@@ -5419,7 +6155,7 @@ impl Sheets {
                     };
                     let v = computed
                         .or_else(|| self.ann.strs.get(&tg.target).and_then(|x| x.get(p)).cloned())
-                        // (a duct's, pipe's or cable tray's own: a tray's service type, "CFO")
+                        // (a duct's, pipe's or cable tray's own: a tray's service type)
                         .or_else(|| self.curve_strs.get(&tg.target).and_then(|x| x.get(p)).cloned())
                         .or_else(|| ty.and_then(|y| self.ann.strs.get(y)).and_then(|x| x.get(p)).cloned())?;
                     (!v.is_empty()).then(|| (i, format!("{pre}{v}{suf}")))
@@ -5430,7 +6166,7 @@ impl Sheets {
                 let k = vp.scale;
                 let pt = |o: [f64; 2]| [m(h[0] + o[0] * k), m(h[1] + o[1] * k)];
                 // (from its texts' side facing its elbow, level with its head, as Revit attaches
-                // it: past "DN22" on P-213, not through it)
+                // it: past the text, not through it)
                 let first = pt(elbow.map(|_| 0.0));
                 let toward = if elbow[0].hypot(elbow[1]) > 1e-9 { pt(elbow) } else { pt(end) };
                 let attach = texts_box(&out.texts[texts0..]).filter(|b| toward[0] < b[0] || toward[0] > b[2]).map_or(first, |b| [if toward[0] < b[0] { b[0] } else { b[2] }, first[1]]);
@@ -5457,8 +6193,8 @@ impl Sheets {
                 }
             }
             // a tag of the primary view shows in a dependent view only when all of it, its
-            // leader too, lies within the dependent view's annotation crop (Revit, on the 72
-            // dependent views on sheets: no tag shown otherwise; P-212's keynote "2" crosses it)
+            // leader too, lies within the dependent view's annotation crop (Revit, on every
+            // dependent view checked: no tag shown otherwise, a keynote crossing it included)
             if tg.owner != vp.view {
                 if let Some(r) = acrop {
                     // its texts' box (turned ones: their anchors), its lines
@@ -5483,7 +6219,7 @@ impl Sheets {
                     let (r, e) = ([m(r[0]) as f64, m(r[1]) as f64, m(r[2]) as f64, m(r[3]) as f64], 0.0005);
                     // (and it, or what it tags, reaches into the view's crop itself: a model
                     // element's line or origin; a detail item, drawn in the view, will do:
-                    // AC-212's keynote "9" on a duct's insulation just below its crop is not shown)
+                    // a keynote on a duct's insulation just below its crop is not shown)
                     let mc = mcrop.map(|c| [m(c[0].min(c[2])) as f64, m(c[1].min(c[3])) as f64, m(c[0].max(c[2])) as f64, m(c[1].max(c[3])) as f64]);
                     // (what it tags reaches into the crop with its width: a duct or pipe's line,
                     // grown by half its size, as Revit's box of it)
@@ -5523,12 +6259,13 @@ impl Sheets {
         // view references: their symbol at their point, along their direction, labelled with
         // the sheet showing the view they point to
         let numbers = self.sheet_numbers.lock().map(|n| n.clone()).unwrap_or_default();
+        const REFERENCE_VIEWERS: i64 = -2000198;
         // (never one pointing to the view itself)
-        for rv in self.ref_viewers.iter().filter(|r| mine(r.owner) && r.target != vp.view && !view.hidden.contains(&r.id) && !self.views.get(&view.primary).is_some_and(|p| p.hidden.contains(&r.id))) {
+        for rv in self.ref_viewers.iter().filter(|r| mine(r.owner) && r.target != vp.view && !self.hides(view, r.id, REFERENCE_VIEWERS) && !self.views.get(&view.primary).is_some_and(|p| p.hidden.contains(&r.id))) {
             let Some(sy) = self.level_heads.get(&rv.attr).and_then(|h| self.symbols.get(h)) else { continue };
             let h = mp.apply(rv.at);
             // (one to a 3D view within the view's crop itself: between it and the annotation
-            // crop it is not shown, P-501's "6 / P-501" in view 01; a "VOIR PLAN" there is)
+            // crop it is not shown; one to a plan there is)
             let to_3d = self.views.get(&rv.target).is_some_and(|t| t.class.starts_with("DBView3d"));
             if !inside([h[0], h[1]]) || (to_3d && !in_model_crop([h[0], h[1]])) {
                 continue;
@@ -5540,6 +6277,7 @@ impl Sheets {
             }
             let (c, s) = (angle.cos(), angle.sin());
             let tf = Trf::new([c, s, 0.0, -s, c, 0.0, 0.0, 0.0, 1.0], [h[0], h[1], 0.0]);
+            let n0 = (out.strokes.len(), out.fills.len(), out.texts.len());
             self.put_symbol(out, sy, &tf, None);
             for t in &sy.texts {
                 push_text(out, t, Some(&tf), 1.0, t.text.clone(), self.look(t));
@@ -5565,6 +6303,17 @@ impl Sheets {
                     })
                     .collect();
                 push_text(out, t, Some(&tf), 1.0, t.join(&vals), self.look(t));
+            }
+            // (its label running past the annotation crop: not shown)
+            let past = out.texts[n0.2..].iter().any(|t| {
+                let w = sw_format::row_width(&t.text, t.font_size(), t.bold, t.italic, &t.font) * sw_format::ROW_UNIT;
+                let a = [t.pos[0] - t.dir[0] * w * t.halign as f32 * 0.5, t.pos[1] - t.dir[1] * w * t.halign as f32 * 0.5];
+                [a, [a[0] + t.dir[0] * w, a[1] + t.dir[1] * w]].iter().any(|p| !inside([p[0] as f64 / FEET, p[1] as f64 / FEET]))
+            });
+            if past {
+                out.strokes.truncate(n0.0);
+                out.fills.truncate(n0.1);
+                out.texts.truncate(n0.2);
             }
         }
         // callouts drawn in this view (or in the view it depends on): their boundary (their
@@ -5621,17 +6370,19 @@ impl Sheets {
         if !(plan || upright) || view.hidden_cats.contains(&VIEWERS) || view.hidden_cats.contains(&SECTIONS) {
             return;
         }
-        let cut = if plan {
+        let (depth, cut) = if plan {
             let Some(r) = self.plan_range(view) else { return };
-            r.1
+            (r.0, r.1)
         } else {
-            0.0
+            (0.0, 0.0)
         };
         // the view's plane (a point, its normal), its annotation crop (view feet), its crop box
         let (o, n, dub, host_box) = host;
         let k = view.scale.max(1e-9);
         for mk in self.marks.iter().filter(|mk| mk.method == 201 && mk.target != vp.view && mk.crop.bz[2].abs() < 0.01) {
             let Some((a, b)) = mk.front else { continue };
+            // (the graphics the view, its filters or the mark itself give it)
+            let look = self.elem_look(view, mk.id, self.filter_look(view, mk.id, SECTIONS));
             // (hidden in this view: its own list, as a model element)
             if view.hidden.contains(&mk.id) || (mk.coarser > 0.0 && view.scale < mk.coarser - 1e-9) {
                 continue;
@@ -5643,10 +6394,11 @@ impl Sheets {
             if self.hides(view, mk.id, SECTIONS) {
                 continue;
             }
-            // its box's height across the plan's cut plane
+            // its box between the plan's cut plane and its view depth (a cut plane above
+            // every section, the depth unlimited: Revit marks them all)
             let c = &mk.crop;
             let (z0, z1) = (c.orig[2] + c.by[2] * c.off[3], c.orig[2] + c.by[2] * c.off[2]);
-            if plan && (cut < z0.min(z1) - 1e-6 || cut > z0.max(z1) + 1e-6) {
+            if plan && !reaches((z0, z1), depth, cut) {
                 continue;
             }
             let Some(target) = self.views.get(&mk.target) else { continue };
@@ -5667,8 +6419,9 @@ impl Sheets {
             let (base, default) = if plan {
                 (a, [t0.min(t1), t0.max(t1)])
             } else {
+                // (only a section square to the view, as a grid)
                 let den = dot(dir, n);
-                if den.abs() < 1e-6 {
+                if den.abs() < 0.9998 {
                     continue;
                 }
                 let s = dot(sub(o, a), n) / den;
@@ -5731,6 +6484,7 @@ impl Sheets {
             for pts in pieces {
                 let lines = self.ann.category_line(SECTION_LINE, &pts).unwrap_or_else(|| vec![(pts.to_vec(), self.ann.pen(5), [0; 3])]);
                 for (pts, w, col) in lines {
+                    let (w, col) = (look.pen.map_or(w, |p| self.ann.pen(p)), look.line.unwrap_or(col));
                     out.strokes.push(Stroke2d { pts: pts.iter().map(|q| [m(q[0]), m(q[1])]).collect(), width: m(w), color: col });
                 }
             }
@@ -5751,7 +6505,12 @@ impl Sheets {
                 };
                 let Some(sy) = self.symbols.get(&sym) else { continue };
                 let tf = Trf::new([inward[0], inward[1], 0.0, lk[0], lk[1], 0.0, 0.0, 0.0, 1.0], [end[0], end[1], 0.0]);
+                let n0 = out.strokes.len();
                 self.put_symbol(out, sy, &tf, None);
+                for s in &mut out.strokes[n0..] {
+                    s.width = look.pen.map_or(s.width, |p| m(self.ann.pen(p)));
+                    s.color = look.line.unwrap_or(s.color);
+                }
                 // (its circle's contents upright: its texts and labels about the circle's centre)
                 let pivot = closed_centre(sy, self.family_drawing(sy, None).as_deref());
                 let pc = tf.apply([pivot[0], pivot[1], 0.0]);
@@ -5832,9 +6591,16 @@ impl Sheets {
             }
             // its head in this view (else in the view it depends on), the leader to it from the
             // nearest point of the boundary
-            let Some((h, leader)) = mk.heads.iter().find(|h| h.0 == vp.view).or_else(|| mk.heads.iter().find(|h| h.0 == view.primary)).or(mk.heads.first()).map(|h| (proj(h.1), h.2)) else { continue };
+            // (none for this view nor its primary: beside the middle of the boundary's right side,
+            // no leader, as Revit shows it)
+            let right = || {
+                let (x, y0, y1) = outline.iter().flatten().fold((f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY), |a, p| (a.0.max(p[0]), a.1.min(p[1]), a.2.max(p[1])));
+                ([x, (y0 + y1) * 0.5], None)
+            };
+            let placed = mk.heads.iter().find(|h| h.0 == vp.view).or_else(|| mk.heads.iter().find(|h| h.0 == view.primary));
+            let (h, leader) = placed.map_or_else(right, |h| (proj(h.1), h.2));
             // (its leader: from the boundary's point nearest its elbow by its elbow, else
-            // straight from the boundary's point nearest the head: P-111's leaving the
+            // straight from the boundary's point nearest the head, leaving the
             // boundary square to it)
             let pts: Vec<P2> = match leader {
                 Some((end, elbow)) => {
@@ -5856,7 +6622,7 @@ impl Sheets {
             }
             let Some(sy) = self.symbols.get(&head) else { continue };
             // the head touches the leader by its side facing it, level with its origin; reached
-            // from above or below, by its top or bottom, its middle there (P-211's)
+            // from above or below, by its top or bottom, its middle there)
             let q = to_paper(h);
             let prev = if pts.len() >= 2 { pts[pts.len() - 2] } else { q };
             let upright = (prev[1] - q[1]).abs() > (prev[0] - q[0]).abs();
@@ -5864,12 +6630,15 @@ impl Sheets {
             let dl = dx.hypot(dy);
             let slanted = dl > 1e-9 && dx.abs().min(dy.abs()) > 0.2 * dl;
             let at = match drawn_box(sy, self.family_drawing(sy, None).as_deref()) {
-                // reached aslant: the leader aimed at its middle, touching it there (AC-232's)
+                // reached aslant: the leader aimed at its middle, touching it there)
                 Some(b) if slanted => {
                     let r = (b[2] - b[0]).min(b[3] - b[1]) * 0.5;
                     [(b[0] + b[2]) * 0.5 - r * dx / dl, (b[1] + b[3]) * 0.5 - r * dy / dl]
                 }
                 Some(b) if upright => [(b[0] + b[2]) * 0.5, if prev[1] > q[1] { b[3] } else { b[1] }],
+                // (placed by default: its width off the boundary; shortcut: fitted on one
+                // only, recheck with another callout head left at its default)
+                Some(b) if placed.is_none() => [b[0] - (b[2] - b[0]), 0.0],
                 Some(b) => [if prev[0] <= q[0] { b[0] } else { b[2] }, 0.0],
                 None => [0.0; 2],
             };
@@ -5947,12 +6716,23 @@ fn closed_centre(sy: &Sym, drawn: Option<&crate::rvt_annot::Drawn>) -> P2 {
         return [(b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5];
     }
     // (no closed curve: the middle of its lines along its line, on the line; a "▷" head drawn as
-    // three single lines, its "IOU" and "Coupe 37" upright on the section line, AC-XX2)
+    // three single lines, its texts upright on the section line)
     let mut x = [f64::INFINITY, f64::NEG_INFINITY];
     for p in sy.curves.iter().flatten().map(|p| p[0]).chain(drawn.into_iter().flat_map(|d| d.strokes.iter().flat_map(|s| s.0.iter().map(|p| p[0])))) {
         x = [x[0].min(p), x[1].max(p)];
     }
     if x[0].is_finite() { [(x[0] + x[1]) * 0.5, 0.0] } else { [0.0, 0.0] }
+}
+
+/// Revit draws a family's lines from its last to its first: where two lie on each other (a title
+/// block's frame) the first one shows. Between two masking regions only: each still hides the
+/// lines it hid.
+fn last_first(d: &mut crate::rvt_annot::Drawn) {
+    let mut at: Vec<usize> = d.masks.iter().map(|m| m.0.min(d.strokes.len())).chain([0, d.strokes.len()]).collect();
+    at.sort_unstable();
+    for w in at.windows(2) {
+        d.strokes[w[0]..w[1]].reverse();
+    }
 }
 
 /// The drawing `d` turned about `c` (paper metres) by `turns` quarter turns counter-clockwise.
@@ -6148,7 +6928,7 @@ fn extend_ends(segs: &[[P2; 2]], reach: f64) -> Vec<[P2; 2]> {
             }
         }
     }
-    // loose ends nothing ahead meets (a line broken in two, AC-294's ZF1, or stopping short
+    // loose ends nothing ahead meets (a line broken in two, or stopping short
     // beside an arc's end): joined to the nearest other line's end within reach
     for &(i, a) in &loose {
         let near = segs.iter().enumerate().filter(|(j, _)| *j != i).flat_map(|(_, t)| *t).map(|b| (((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt(), b)).filter(|(l, _)| *l > TOL && *l <= reach).min_by(|x, y| x.0.total_cmp(&y.0));
@@ -6166,7 +6946,7 @@ fn face_around(segs: &[[P2; 2]], p: P2) -> Option<Vec<[P2; 2]>> {
     let cross = |a: P2, b: P2| a[0] * b[1] - a[1] * b[0];
     let sub = |a: P2, b: P2| [a[0] - b[0], a[1] - b[1]];
     // a line whose end meets no other is drawn to where it meets the nearest line within a
-    // foot, that line drawn there too (Revit joins its boundary lines' ends: AC-293's ZF12
+    // foot, that line drawn there too (Revit joins its boundary lines' ends: an area
     // closes at a corner its two lines stop 14 cm short of)
     let segs = &extend_ends(segs, 1.0);
     // each line split where another crosses or touches it
@@ -6286,17 +7066,17 @@ fn push_text(out: &mut Sheet2d, t: &RawText, tf: Option<&Trf>, hk: f64, text: St
     // a text stays readable: mirrored, it stays upright on the other side of its line; a text, or
     // a label kept readable (flag 0x2000), turned past a quarter turn either way (to -90° included)
     // is turned half a turn about where it stands (on Revit's prints, a sprinkler symbol's text
-    // at 110° reads at -70°); another keeps its angle (a view reference's "VOIR PLAN …" at
-    // -90°, AC-225); one its own document already turned (its alignment flags and low bits
-    // say different sides) is not turned again (AC-607's valve "GTB", "T1" read downwards,
-    // where AC-604's "GT" at -90° reads upwards)
+    // at 110° reads at -70°); another keeps its angle (a view reference's label at
+    // -90°); one its own document already turned (its alignment flags and low bits
+    // say different sides) is not turned again (a valve's letters read downwards
+    // there, where another's at -90° read upwards)
     let v = if mirrored { 2 - v } else { v };
     let ang = b[1].atan2(b[0]);
     let turned = t.flags & 0x1c0 != 0 && (t.flags & 3) as u8 != h;
     let readable = (t.params.is_empty() || t.flags & 0x2000 != 0) && !turned;
     let over = readable && (ang > std::f64::consts::FRAC_PI_2 + 1e-4 || ang <= -std::f64::consts::FRAC_PI_2 + 1e-4);
     // (a text in a box of its own width turned about the box's middle: its alignment kept,
-    // where its box's other side was: P-608's "TUYAUTERIE - 07" left-aligned at the left of
+    // where its box's other side was: a note left-aligned at the left of
     // its box, its leader leaving the box's right side)
     let (o, b, h, v) = match (over, t.wrap > 0.0 && t.params.is_empty()) {
         (true, true) => {
@@ -6307,15 +7087,15 @@ fn push_text(out: &mut Sheet2d, t: &RawText, tf: Option<&Trf>, hk: f64, text: St
         _ => (o, b, h, v),
     };
     // (its paragraphs indented from its box's left: their room starts further along its line,
-    // the box turned for readability too: P-601's centred "SURPRESSEUR" half its 12.7 mm indent right)
+    // the box turned for readability too: a centred one half its indent right)
     let ind = t.indent * hk;
     let k = ind * (1.0 - h.min(2) as f64 * 0.5) / l;
     let o = [o[0] + b[0] * k, o[1] + b[1] * k, o[2]];
     // (its rich text's parts when it is the text itself, not a label's values)
     let spans = if text == t.text { t.spans.clone() } else { Vec::new() };
     // (bold by its type or when its rich text mostly is, unless its parts say which are, whatever
-    // its type: AC-100's notes, bold French lines and italic English ones spaced by their own
-    // faces; its legend's "\b0\i SHEET ON WHICH…" under a bold type, printed italic only)
+    // its type: a note's bold lines and its italic ones spaced by their own faces; a legend's
+    // "\b0\i" text under a bold type, printed italic only)
     let bold = spans.is_empty() && (bold || t.bold);
     out.texts.push(Text2d {
         pos: [m(o[0]), m(o[1])],
@@ -6385,6 +7165,31 @@ fn within(d: &crate::rvt_annot::Drawn, curves: &[Vec<V3>]) -> bool {
     off * 10 <= pts.len()
 }
 
+/// The box (x0, y0, x1, y1) of a family's lines and regions; None when it draws nothing.
+fn extents(d: &crate::rvt_annot::Drawn) -> Option<[f64; 4]> {
+    let regions = d.fills.iter().flat_map(|f| f.0.iter().flatten()).chain(d.hatches.iter().flat_map(|h| h.0.iter().flatten()));
+    let pts = d.strokes.iter().flat_map(|s| &s.0).chain(regions);
+    let b = pts.fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]);
+    (b[0] <= b[2]).then_some(b)
+}
+
+/// Extents `o` of a type seen as those of its document `b`: a flipped instance's own type is
+/// flipped with it (along each axis, the reading that moves the sides least).
+fn unflipped(o: &[f64; 4], b: &[f64; 4]) -> [f64; 4] {
+    let mut r = *o;
+    for a in 0..2 {
+        let (s, t) = ((o[a], o[a + 2]), (-o[a + 2], -o[a]));
+        let d = |s: (f64, f64)| (s.0 - b[a]).abs() + (s.1 - b[a + 2]).abs();
+        (r[a], r[a + 2]) = if d(t) < d(s) { t } else { s };
+    }
+    r
+}
+
+/// Whether two boxes are the same, within 0.03 mm.
+fn same_box(a: &[f64; 4], b: &[f64; 4]) -> bool {
+    a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-4)
+}
+
 /// Whether most of a type's own (regenerated) lines are not where its family document draws
 /// them: its parameters move them (a parametric family, drawn at its default values).
 fn moved(d: &crate::rvt_annot::Drawn, curves: &[Vec<V3>]) -> bool {
@@ -6439,7 +7244,7 @@ fn put_drawn(out: &mut Sheet2d, d: &crate::rvt_annot::Drawn, to_paper: &dyn Fn(P
 
 /// Weight of the lines where the view cuts the elements (paper feet, 0.35 mm).
 const CUT_PEN: f64 = 0.35 / 304.8;
-/// Built-in categories Revit does not cut (furniture, fixtures, equipment, planting,
+/// Built-in categories Revit does not cut, with the MEP ones of `ABOVE_CUT` (furniture, fixtures, equipment, planting,
 /// entourage, parking, site, topography): drawn in projection even across the cut plane.
 const NOT_CUT: [i64; 13] = [-2000080, -2001100, -2001160, -2001120, -2001060, -2001040, -2001140, -2001350, -2001360, -2001370, -2001180, -2001260, -2001340];
 /// Categories whose cut section is hatched: walls, floors, roofs, columns, structural columns.
@@ -6447,13 +7252,49 @@ const HATCHED: [i64; 5] = [-2000011, -2000032, -2000035, -2000100, -2001330];
 /// Spacing of the hatch lines on paper (feet, about 1.5 mm).
 const HATCH_GAP: f64 = 0.005;
 
-/// Diagonal (45°) hatch lines `gap` apart inside the closed outline `edges` (even-odd).
-fn hatch(edges: &[[P2; 2]], gap: f64) -> Vec<(P2, P2)> {
-    hatch_at(edges, gap, std::f64::consts::FRAC_PI_4)
+/// The lines of a flexible duct or pipe of radius `r` along `path` (view coordinates), folds
+/// about `step` apart along the path as seen: a line across at each (drawing `how` 3: also
+/// halfway a shorter one, their ends joined by the zigzag of its sides). None seen end on.
+fn flex_pattern(path: &[V3], r: f64, how: i64, step: f64) -> Vec<[V3; 2]> {
+    let mut at = vec![0.0];
+    let mut whole = 0.0;
+    for w in path.windows(2) {
+        at.push(at[at.len() - 1] + (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]));
+        whole += dot(sub(w[1], w[0]), sub(w[1], w[0])).sqrt();
+    }
+    let len = at[at.len() - 1];
+    if path.len() < 2 || len < 0.01 * whole {
+        return Vec::new();
+    }
+    let zigzag = how == 3;
+    let n = (len / step).round().max(1.0) as usize * if zigzag { 2 } else { 1 };
+    let ends: Vec<[V3; 2]> = (0..=n)
+        .map(|i| {
+            let l = len * i as f64 / n as f64;
+            let k = at.partition_point(|a| *a <= l).clamp(1, path.len() - 1);
+            let (p, q) = (path[k - 1], path[k]);
+            let d = at[k] - at[k - 1];
+            let f = if d > 1e-12 { (l - at[k - 1]) / d } else { 0.0 };
+            // (across the path's direction there: the chord between the neighbouring points)
+            let (a, b) = (path[k.saturating_sub(2)], path[(k + 1).min(path.len() - 1)]);
+            let c = (b[0] - a[0]).hypot(b[1] - a[1]).max(1e-12);
+            let w = if zigzag && i % 2 == 1 { r - len / n as f64 } else { r };
+            let m = [(a[1] - b[1]) / c * w, (b[0] - a[0]) / c * w];
+            [1.0, -1.0].map(|s| [p[0] + (q[0] - p[0]) * f + m[0] * s, p[1] + (q[1] - p[1]) * f + m[1] * s, p[2] + (q[2] - p[2]) * f])
+        })
+        .collect();
+    let sides = ends.windows(2).filter(|_| zigzag).flat_map(|w| [[w[0][0], w[1][0]], [w[0][1], w[1][1]]]);
+    ends.iter().copied().chain(sides).collect()
 }
 
-/// Lines at `angle` (radians) `gap` apart inside the closed outline `edges` (even-odd).
-fn hatch_at(edges: &[[P2; 2]], gap: f64, angle: f64) -> Vec<(P2, P2)> {
+/// Diagonal (45°) hatch lines `gap` apart inside the closed outline `edges` (even-odd).
+fn hatch(edges: &[[P2; 2]], gap: f64) -> Vec<(P2, P2)> {
+    hatch_at(edges, gap, std::f64::consts::FRAC_PI_4, [0.0; 2])
+}
+
+/// Lines at `angle` (radians) `gap` apart, one through `origin`, inside the closed outline
+/// `edges` (even-odd).
+fn hatch_at(edges: &[[P2; 2]], gap: f64, angle: f64, origin: P2) -> Vec<(P2, P2)> {
     let (c, s) = (angle.cos(), angle.sin());
     // rotated frame: u along the hatch, v across it
     let to = |p: P2| [p[0] * c + p[1] * s, p[1] * c - p[0] * s];
@@ -6464,7 +7305,8 @@ fn hatch_at(edges: &[[P2; 2]], gap: f64, angle: f64) -> Vec<(P2, P2)> {
     if !(hi - lo).is_finite() || (hi - lo) / gap > 4000.0 {
         return out;
     }
-    let mut v = (lo / gap).ceil() * gap;
+    let v0 = to(origin)[1];
+    let mut v = v0 + ((lo - v0) / gap).ceil() * gap;
     while v <= hi {
         let mut us: Vec<f64> = e
             .iter()
@@ -6484,12 +7326,33 @@ fn hatch_at(edges: &[[P2; 2]], gap: f64, angle: f64) -> Vec<(P2, P2)> {
     out
 }
 
-/// Most model edges drawn in a view drawn alone (one on a sheet is drawn whole).
-const MAX_SEGMENTS: usize = 60_000;
 /// Most faces drawn to hide edges in one view.
 const MAX_FACES: usize = 1_500_000;
 /// Depth buffer size (pixels on the longer side of a placed view).
 const HLR_PIXELS: usize = 2400;
+/// The same, to order the faces of a shaded view.
+const SHADE_PIXELS: usize = 4800;
+/// Towards the sun of a shaded view: right, up, towards the viewer.
+const SUN: V3 = [0.579_228, 0.579_228, 0.573_576];
+/// `m_surfaces` of a wireframe view.
+const WIREFRAME: i64 = 1;
+/// `m_surfaces` of a view in consistent colours, not lit.
+const FLAT: i64 = 7;
+/// How a view of `m_surfaces` value `m` shows surfaces.
+fn style_of(m: i64) -> Option<sw_format::Surfaces> {
+    use sw_format::Surfaces::*;
+    Some(match m {
+        WIREFRAME => Wireframe,
+        2 => HiddenLine,
+        4 => Shaded,
+        FLAT => Consistent,
+        8 => Realistic,
+        _ => return None,
+    })
+}
+
+/// The colour of what has no material.
+pub(crate) const NO_MATERIAL: [u8; 3] = [127; 3];
 /// Element boxes (metres) small enough to stand for the element when hiding edges.
 const SOLID_BOX: f64 = 0.0;
 
@@ -6536,7 +7399,7 @@ fn elem_overrides(tr: &Tree, s: &Schema) -> HashMap<i64, Look> {
             let sub = |k: &str| g.and_then(|g| g.ptr(k)).and_then(at);
             let fill_on = g.and_then(|g| g.int("m_bProjFillPatternVisible")).unwrap_or(1) != 0;
             let fill_color = sub("m_oProjFillColor").and_then(override_color);
-            let pattern = sub("m_oProjFillPattern").and_then(|p| p.int("m_fillPatternId")).filter(|p| *p > 0 && fill_on);
+            let pattern = sub("m_oProjFillPattern").and_then(|p| p.int("m_fillPatternId")).filter(|p| (*p > 0 || *p == crate::rvt_annot::SOLID_FILL) && fill_on);
             Look {
                 hidden: false,
                 line: sub("m_oProjPenColor").and_then(override_color),
@@ -6549,10 +7412,16 @@ fn elem_overrides(tr: &Tree, s: &Schema) -> HashMap<i64, Look> {
                     (None, None) => None,
                 },
                 halftone: g.and_then(|g| g.int("m_bHalftone")).unwrap_or(0) != 0,
+                clear: sub("m_oSurfacesTransparency").and_then(|t| t.int("m_transparency")).unwrap_or(0) > 0,
             }
         })
         .collect();
     ah.list("m_elementMap").iter().filter_map(|e| Some((e.int("first")?, looks.get(usize::try_from(e.int("second")?).ok()?)?.clone()))).collect()
+}
+
+/// A view's display setting `field` of the group `of` (`ViewDisplayMgr`).
+fn display(tr: &Tree, s: &Schema, of: &str, field: &str) -> Option<i64> {
+    tr.objs.iter().find(|o| s.name(o.tag) == "ViewDisplayMgr")?.obj(of)?.int(field)
 }
 
 /// A view's filters and what each does there (`FilterOverrides` -> `FilterGraphicSettings`).
@@ -6565,7 +7434,7 @@ fn view_filters(tr: &Tree, s: &Schema) -> Vec<FilterUse> {
             let g = o.ptr("m_pOverrideGraphicSettings").and_then(at);
             let sub = |k: &str| g.and_then(|g| g.ptr(k)).and_then(at);
             let fill_on = g.and_then(|g| g.int("m_bProjFillPatternVisible")).unwrap_or(1) != 0;
-            let pattern = sub("m_oProjFillPattern").and_then(|p| p.int("m_fillPatternId")).filter(|p| *p > 0 && fill_on);
+            let pattern = sub("m_oProjFillPattern").and_then(|p| p.int("m_fillPatternId")).filter(|p| (*p > 0 || *p == crate::rvt_annot::SOLID_FILL) && fill_on);
             Some(FilterUse {
                 filter: o.int("m_filterElemId")?,
                 visible: o.int("m_bVisibilityFlag").unwrap_or(1) != 0,
@@ -6574,6 +7443,7 @@ fn view_filters(tr: &Tree, s: &Schema) -> Vec<FilterUse> {
                 pattern: sub("m_oProjLinePattern").and_then(|p| p.int("m_linePatternId")).filter(|id| *id != 0 && *id != -1),
                 fill: pattern.map(|p| (p, sub("m_oProjFillColor").and_then(override_color).unwrap_or([0; 3]))),
                 halftone: g.and_then(|g| g.int("m_bHalftone")).unwrap_or(0) != 0,
+                clear: sub("m_oSurfacesTransparency").and_then(|t| t.int("m_transparency")).unwrap_or(0) > 0,
             })
         })
         .collect()
@@ -6692,11 +7562,38 @@ fn ids_of(tr: &Tree, s: &Schema, class: &str, field: &str) -> crate::det::HashSe
 
 /// The model's drawable edges (metres): feature edges of the rebuilt meshes, box edges of
 /// the others, with each element's box and the faces that hide what is behind them.
-pub(crate) struct Edges<'a> {
+pub(crate) struct Edges {
     /// element, category, box, its sharp edges (with their subcategory) and its smooth edges
     /// with the normals of their two faces (drawn where they outline it: its silhouette from
     /// the view) at each detail level (coarse, medium, fine: the solids shown there), its mesh
-    items: Vec<(i64, i64, [f64; 3], [f64; 3], [std::sync::Arc<(Vec<([V3; 2], i64)>, Vec<Smooth>)>; 3], Option<&'a Mesh>)>,
+    items: Vec<(i64, i64, [f64; 3], [f64; 3], Levels, Option<Arc<Mesh>>)>,
+    /// The solids of insulation, drawn with their hosts.
+    insulation: HashMap<i64, Arc<Mesh>>,
+}
+
+/// An element's sharp and smooth edges.
+type EdgeSet = (Vec<([V3; 2], i64)>, Vec<Smooth>);
+
+/// An element's edges at each detail level, worked out the first time a view shows it there.
+struct Levels {
+    /// The same solids at every level: one set of edges.
+    same: bool,
+    sets: [std::sync::OnceLock<EdgeSet>; 3],
+}
+
+impl Levels {
+    fn at(&self, detail: i64, cat: i64, lo: V3, hi: V3, mesh: Option<&Mesh>) -> &EdgeSet {
+        let d = detail.clamp(1, 3);
+        self.sets[if self.same { 0 } else { d as usize - 1 }].get_or_init(|| match mesh {
+            Some(m) if self.same => feature_edges(m),
+            // the edges of the solids this level shows
+            Some(m) => feature_edges_where(m, &|t| shown_at(tri_vis(m, t), d)),
+            // (a sprinkler's box holds its plan symbol at the view's scale, not its
+            // small head: none, where Revit shows only its plan symbol)
+            None if cat == SPRINKLERS => (Vec::new(), Vec::new()),
+            None => ([(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)].iter().map(|&(a, b)| ([corner(lo, hi, a), corner(lo, hi, b)], -1)).collect(), Vec::new()),
+        })
+    }
 }
 
 /// Whether a family solid of visibility `vis` (`m_famElemVisibility`, -1: everywhere) shows
@@ -6721,6 +7618,17 @@ type SegStyle = (f64, [u8; 3], i64);
 /// subcategory.
 type Smooth = ([V3; 2], V3, V3, i64);
 
+/// A face of material colour `c` as a shaded view shows it, its normal `n` towards the viewer
+/// (view axes), lit from the upper right (measured on spheres Revit drew: within a level).
+/// shortcut: the sun every view of the model has, 135 and 35 degrees relative to the view, until a
+/// view with its own is met.
+fn shade(c: [u8; 3], n: V3, ambient: f64) -> [u8; 3] {
+    let half = SUN[2] + 1.0;
+    let shine = (dot(n, SUN) + n[2]).max(0.0) / (SUN[0] * SUN[0] + SUN[1] * SUN[1] + half * half).sqrt();
+    let k = ambient + 0.98 * dot(n, SUN).max(0.0) + 0.415 * shine.powi(57);
+    c.map(|v| (v as f64 * k).min(255.0) as u8)
+}
+
 /// Whether point `p` is inside polygon `poly` (even-odd).
 fn inside_poly(poly: &[P2], p: P2) -> bool {
     let mut inside = false;
@@ -6734,6 +7642,44 @@ fn inside_poly(poly: &[P2], p: P2) -> bool {
     inside
 }
 
+/// Whether point `p` is inside an outline made of several loops (even-odd).
+fn in_shape(loops: &[Vec<P2>], p: P2) -> bool {
+    loops.iter().filter(|l| inside_poly(l, p)).count() % 2 == 1
+}
+
+/// The parts (from, to: 0 at `a`, 1 at `b`) of segment a-b inside an outline.
+fn inside_shape(loops: &[Vec<P2>], a: P2, b: P2) -> Vec<(f64, f64)> {
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let mut ts = vec![0.0, 1.0];
+    for l in loops {
+        for (i, p) in l.iter().enumerate() {
+            let q = l[(i + 1) % l.len()];
+            let e = [q[0] - p[0], q[1] - p[1]];
+            let det = d[0] * e[1] - d[1] * e[0];
+            if det.abs() < 1e-15 {
+                continue;
+            }
+            let w = [p[0] - a[0], p[1] - a[1]];
+            let (t, u) = ((w[0] * e[1] - w[1] * e[0]) / det, (w[0] * d[1] - w[1] * d[0]) / det);
+            if t > 0.0 && t < 1.0 && (0.0..=1.0).contains(&u) {
+                ts.push(t);
+            }
+        }
+    }
+    ts.sort_by(f64::total_cmp);
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    for w in ts.windows(2) {
+        let t = (w[0] + w[1]) * 0.5;
+        if (w[1] - w[0] > 1e-9 || d == [0.0; 2]) && in_shape(loops, [a[0] + d[0] * t, a[1] + d[1] * t]) {
+            match out.last_mut() {
+                Some(l) if l.1 == w[0] => l.1 = w[1],
+                _ => out.push((w[0], w[1])),
+            }
+        }
+    }
+    out
+}
+
 /// Corners of box `k` (bit 0: x, 1: y, 2: z).
 fn corner(lo: V3, hi: V3, k: usize) -> V3 {
     [if k & 1 == 0 { lo[0] } else { hi[0] }, if k & 2 == 0 { lo[1] } else { hi[1] }, if k & 4 == 0 { lo[2] } else { hi[2] }]
@@ -6742,50 +7688,85 @@ fn corner(lo: V3, hi: V3, k: usize) -> V3 {
 /// The 12 triangles of a box (corner indices).
 const BOX_TRIS: [[usize; 3]; 12] = [[0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5], [0, 4, 5], [0, 5, 1], [2, 3, 7], [2, 7, 6], [0, 2, 6], [0, 6, 4], [1, 5, 7], [1, 7, 3]];
 
-impl<'a> Edges<'a> {
+impl Edges {
+    /// Lets go of the edges worked out so far (a gigabyte on a large project).
+    pub(crate) fn forget(&mut self) {
+        for i in &mut self.items {
+            i.4.sets = Default::default();
+        }
+    }
+
     /// The edges of the model elements (id, category, box, rebuilt mesh if any).
-    pub(crate) fn new(model: &[(i64, i64, [f64; 3], [f64; 3], Option<&'a Mesh>)]) -> Edges<'a> {
-        let items = model
-            .iter()
-            .map(|(id, cat, lo, hi, mesh)| {
-                let mesh = mesh.filter(|m| !m.tri.is_empty());
-                let levels = match mesh {
-                    // the same solids at every level: one set of edges
-                    Some(m) if m.vis.iter().all(|r| (1..=3).all(|d| shown_at(r.1, d))) => {
-                        let e = std::sync::Arc::new(feature_edges(m));
-                        [e.clone(), e.clone(), e]
-                    }
-                    // else the edges of the solids each level shows
-                    Some(m) => [1, 2, 3].map(|d| std::sync::Arc::new(feature_edges_where(m, &|t| shown_at(tri_vis(m, t), d)))),
-                    // (a sprinkler's box holds its plan symbol at the view's scale, not its
-                    // small head: none, FP-113, where Revit shows only the GHOST symbol)
-                    None if *cat == SPRINKLERS => {
-                        let e = std::sync::Arc::new((Vec::new(), Vec::new()));
-                        [e.clone(), e.clone(), e]
-                    }
-                    None => {
-                        let e = std::sync::Arc::new(([(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)].iter().map(|&(a, b)| ([corner(*lo, *hi, a), corner(*lo, *hi, b)], -1)).collect(), Vec::new()));
-                        [e.clone(), e.clone(), e]
-                    }
-                };
-                (*id, *cat, *lo, *hi, levels, mesh)
-            })
-            .collect();
-        Edges { items }
+    pub(crate) fn new(model: impl Iterator<Item = (i64, i64, [f64; 3], [f64; 3], Option<Arc<Mesh>>)>) -> Edges {
+        let mut insulation = HashMap::default();
+        let mut items = Vec::new();
+        for (id, cat, lo, hi, mesh) in model {
+            if [DUCT_INSULATION, PIPE_INSULATION, DUCT_LINING].contains(&cat) {
+                insulation.extend(mesh.map(|m| (id, m)));
+                continue;
+            }
+            let same = mesh.as_ref().is_none_or(|m| m.vis.iter().all(|r| (1..=3).all(|d| shown_at(r.1, d))));
+            items.push((id, cat, lo, hi, Levels { same, sets: Default::default() }, mesh));
+        }
+        Edges { items, insulation }
     }
 }
 
 /// Edges of a mesh where its faces meet at an angle (or on its border), as Revit draws a
 /// solid's edges; and the edges inside its curved surfaces (facets meeting nearly flat), with
 /// their faces' normals, which show only as the silhouette.
-fn feature_edges(m: &Mesh) -> (Vec<([V3; 2], i64)>, Vec<Smooth>) {
+fn feature_edges(m: &Mesh) -> EdgeSet {
     feature_edges_where(m, &|_| true)
 }
 
+/// What a mesh shows at detail level `level` (1 coarse, 2 medium, 3 fine), for checks (metres):
+/// its sharp edges as the views draw them, and the triangles of its curved surfaces.
+pub fn mesh_edges(m: &Mesh, level: i64) -> (Vec<[V3; 2]>, Vec<[[f32; 3]; 3]>) {
+    let shown = |t: usize| shown_at(tri_vis(m, t), level);
+    let (sharp, smooth) = feature_edges_where(m, &shown);
+    let key = |a: V3, b: V3| {
+        let q = |p: V3| p.map(|x| (x * 2000.0).round() as i64);
+        (q(a).min(q(b)), q(a).max(q(b)))
+    };
+    let soft: crate::det::HashSet<_> = smooth.iter().map(|s| key(s.0[0], s.0[1])).collect();
+    let curved = m.tri.iter().enumerate().filter(|(t, _)| shown(*t)).map(|(_, t)| t.map(|i| m.pos[i as usize]));
+    let curved = curved.filter(|p| (0..3).any(|k| soft.contains(&key(p[k].map(f64::from), p[(k + 1) % 3].map(f64::from)))));
+    (sharp.into_iter().map(|e| e.0).collect(), curved.collect())
+}
+
+/// The triangles' edges `feature_edges_where` sorts: their rounded ends and their index in the
+/// second; their ends, their triangle's normal, their subcategory; the very ends of those at one
+/// place, their index in the second.
+type EdgeRoom = (Vec<([i64; 3], [i64; 3], u32)>, Vec<([V3; 2], V3, i64)>, Vec<([[u64; 3]; 2], u32)>);
+thread_local!(static ROOM: std::cell::Cell<EdgeRoom> = const { std::cell::Cell::new((Vec::new(), Vec::new(), Vec::new())) });
+
+/// Whether the edges `g` of `of` (each triangle's three in a row), at one place, are those of
+/// triangles of one plane, as many on each side.
+fn inside_caps(g: impl Iterator<Item = usize>, of: &[([V3; 2], V3, i64)]) -> bool {
+    let mut first: Option<([V3; 2], V3)> = None;
+    let mut balance = 0;
+    for i in g {
+        let ([a, b], n) = *first.get_or_insert((of[i].0, of[i].1));
+        if dot(n, of[i].1).abs() < 0.9999 {
+            return false;
+        }
+        let third = of[i / 3 * 3 + (i + 2) % 3].0[0];
+        let (u, v) = (sub(b, a), sub(third, a));
+        let side = dot(n, [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]);
+        balance += if side > 0.0 { 1 } else { -1 };
+    }
+    balance == 0
+}
+
 /// `feature_edges` of the triangles `keep` keeps (by index).
-fn feature_edges_where(m: &Mesh, keep: &dyn Fn(usize) -> bool) -> (Vec<([V3; 2], i64)>, Vec<Smooth>) {
+fn feature_edges_where(m: &Mesh, keep: &dyn Fn(usize) -> bool) -> EdgeSet {
     let q = |p: [f32; 3]| [(p[0] * 2000.0).round() as i64, (p[1] * 2000.0).round() as i64, (p[2] * 2000.0).round() as i64];
-    let mut by: std::collections::BTreeMap<([i64; 3], [i64; 3]), (Vec<[f64; 3]>, [V3; 2], i64)> = std::collections::BTreeMap::new();
+    // each triangle's edges with its normal, sorted so that those between the same two points
+    // come together, in the triangles' order
+    // (their room kept from one mesh to the next: gigabytes in all on a large project)
+    let (mut by, mut of, mut fine) = ROOM.take();
+    by.clear();
+    of.clear();
     for (ti, t) in m.tri.iter().enumerate().filter(|(ti, _)| keep(*ti)) {
         // its subcategory (its solid's, in its family)
         let sub = match m.cats.binary_search_by_key(&(ti as u32), |r| r.0) {
@@ -6793,7 +7774,7 @@ fn feature_edges_where(m: &Mesh, keep: &dyn Fn(usize) -> bool) -> (Vec<([V3; 2],
             Err(0) => -1,
             Err(i) => m.cats[i - 1].1,
         };
-        let p: Vec<[f32; 3]> = t.iter().map(|&i| m.pos.get(i as usize).copied().unwrap_or_default()).collect();
+        let p = t.map(|i| m.pos.get(i as usize).copied().unwrap_or_default());
         let d = |a: [f32; 3], b: [f32; 3]| [(b[0] - a[0]) as f64, (b[1] - a[1]) as f64, (b[2] - a[2]) as f64];
         let (u, v) = (d(p[0], p[1]), d(p[0], p[2]));
         let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
@@ -6805,22 +7786,51 @@ fn feature_edges_where(m: &Mesh, keep: &dyn Fn(usize) -> bool) -> (Vec<([V3; 2],
         for k in 0..3 {
             let (a, b) = (p[k], p[(k + 1) % 3]);
             let (ka, kb) = (q(a), q(b));
-            let key = if ka <= kb { (ka, kb) } else { (kb, ka) };
-            let e = by.entry(key).or_insert_with(|| (Vec::new(), [a.map(|x| x as f64), b.map(|x| x as f64)], sub));
-            e.0.push(n);
+            by.push((ka.min(kb), ka.max(kb), of.len() as u32));
+            of.push(([a.map(|x| x as f64), b.map(|x| x as f64)], n, sub));
         }
     }
     let (mut sharp, mut smooth) = (Vec::new(), Vec::new());
     // the edges of one face only: where faces meet in T (the strips of a cap), each edge of a
     // face meets several of the next face in its plane
     let mut open: Vec<([V3; 2], V3, i64)> = Vec::new();
-    for (ns, e, sub) in by.into_values() {
-        if ns.len() == 1 {
-            open.push((e, ns[0], sub));
-        } else if ns.len() != 2 || dot(ns[0], ns[1]) < SHARP {
-            sharp.push((e, sub));
-        } else if dot(ns[0], ns[1]) < 0.9999 {
-            smooth.push((e, ns[0], ns[1], sub));
+    by.sort_unstable();
+    // (the narrow facets of a small cylinder have their long sides at one place in these steps:
+    // told apart by their very ends, when these pair them)
+    for g in by.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+        if g.len() > 2 && g.len() % 2 == 0 {
+            fine.clear();
+            fine.extend(g.iter().map(|o| {
+                let [a, b] = of[o.2 as usize].0.map(|p| p.map(|x| (x + 0.0).to_bits()));
+                ([a.min(b), a.max(b)], o.2)
+            }));
+            fine.sort_unstable();
+            if fine.chunk_by(|a, b| a.0 == b.0).all(|p| p.len() == 2) {
+                for p in fine.chunks_exact(2) {
+                    let ((e, n0, sub), n1) = (of[p[0].1 as usize], of[p[1].1 as usize].1);
+                    if dot(n0, n1) < SHARP {
+                        sharp.push((e, sub));
+                    } else if dot(n0, n1) < 0.9999 {
+                        smooth.push((e, n0, n1, sub));
+                    }
+                }
+                continue;
+            }
+        }
+        let (e, n0, sub) = of[g[0].2 as usize];
+        match g {
+            [_] => open.push((e, n0, sub)),
+            [_, o] => {
+                let n1 = of[o.2 as usize].1;
+                if dot(n0, n1) < SHARP {
+                    sharp.push((e, sub));
+                } else if dot(n0, n1) < 0.9999 {
+                    smooth.push((e, n0, n1, sub));
+                }
+            }
+            // the same cap of two solids that touch: where its triangles meet is no edge
+            _ if inside_caps(g.iter().map(|o| o.2 as usize), &of) => {}
+            _ => sharp.push((e, sub)),
         }
     }
     // such an edge is one only where no face of its plane lies on its other side
@@ -6841,14 +7851,19 @@ fn feature_edges_where(m: &Mesh, keep: &dyn Fn(usize) -> bool) -> (Vec<([V3; 2],
         let q = |x: f64, s: f64| (x * s).round() as i64;
         Some([q(u[0], 1e3), q(u[1], 1e3), q(u[2], 1e3), q(c[0], 1e3), q(c[1], 1e3), q(c[2], 1e3)])
     };
-    let mut by_line: HashMap<[i64; 6], Vec<usize>> = HashMap::default();
-    for (i, (e, _, _)) in open.iter().enumerate() {
-        if let Some(k) = line_key(e) {
-            by_line.entry(k).or_default().push(i);
-        }
+    // (sorted, and one buffer for all below: threads that allocate for each edge wait for each
+    // other, ten times the work)
+    let mut by_line: Vec<([i64; 6], usize)> = open.iter().enumerate().filter_map(|(i, (e, _, _))| Some((line_key(e)?, i))).collect();
+    by_line.sort_unstable();
+    let mut lines = vec![0..0; open.len()];
+    let mut at = 0;
+    for g in by_line.chunk_by(|a, b| a.0 == b.0) {
+        g.iter().for_each(|x| lines[x.1] = at..at + g.len());
+        at += g.len();
     }
+    let mut cov: Vec<(f64, f64)> = Vec::new();
     for (i, (e, n, sub)) in open.iter().enumerate() {
-        let same: &[usize] = line_key(e).and_then(|k| by_line.get(&k)).map_or(&[], |v| v.as_slice());
+        let same = &by_line[lines[i].clone()];
         let (a, b) = (e[0], e[1]);
         let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
         let l2 = dot(d, d);
@@ -6861,19 +7876,16 @@ fn feature_edges_where(m: &Mesh, keep: &dyn Fn(usize) -> bool) -> (Vec<([V3; 2],
             dot(c, c) / l2 < 1e-8
         };
         let t = |p: V3| dot([p[0] - a[0], p[1] - a[1], p[2] - a[2]], d) / l2;
-        let mut cov: Vec<(f64, f64)> = same
-            .iter()
-            .map(|&j| (j, &open[j]))
-            .filter(|(j, (f, m, _))| *j != i && dot(*n, *m) > 0.9999 && on(f[0]) && on(f[1]))
-            .map(|(_, (f, _, _))| {
-                let (t0, t1) = (t(f[0]), t(f[1]));
-                (t0.min(t1), t0.max(t1))
-            })
-            .collect();
+        cov.clear();
+        let near = same.iter().map(|&(_, j)| (j, &open[j])).filter(|(j, (f, m, _))| *j != i && dot(*n, *m) > 0.9999 && on(f[0]) && on(f[1]));
+        cov.extend(near.map(|(_, (f, _, _))| {
+            let (t0, t1) = (t(f[0]), t(f[1]));
+            (t0.min(t1), t0.max(t1))
+        }));
         cov.sort_by(|x, y| x.0.total_cmp(&y.0));
         let at_t = |t: f64| [a[0] + d[0] * t, a[1] + d[1] * t, a[2] + d[2] * t];
         let mut at = 0.0f64;
-        for (c0, c1) in cov {
+        for &(c0, c1) in &cov {
             if c0 > at + 1e-9 {
                 sharp.push(([at_t(at), at_t(c0.min(1.0))], *sub));
             }
@@ -6886,13 +7898,12 @@ fn feature_edges_where(m: &Mesh, keep: &dyn Fn(usize) -> bool) -> (Vec<([V3; 2],
             sharp.push(([at_t(at), at_t(1.0)], *sub));
         }
     }
+    ROOM.set((by, of, fine));
     (sharp, smooth)
 }
 
-/// Segments on one line joined where they touch or overlap, each run with where it starts
-/// along its line from the first point of that line drawn (the phase of a dash pattern laid
-/// once along the whole line).
-fn collinear_runs(pieces: Vec<(P2, P2)>) -> Vec<(P2, P2, f64)> {
+/// Segments on one line joined where they touch or overlap.
+fn collinear_runs(pieces: Vec<(P2, P2)>) -> Vec<(P2, P2)> {
     // each piece on its line: direction (angle in [0, pi)), offset, from-to along it
     let mut lines: std::collections::BTreeMap<(i64, i64), Vec<(f64, f64, [f64; 2], f64)>> = std::collections::BTreeMap::new();
     let mut out = Vec::new();
@@ -6915,25 +7926,24 @@ fn collinear_runs(pieces: Vec<(P2, P2)>) -> Vec<(P2, P2, f64)> {
     }
     for (_, mut v) in lines {
         v.sort_by(|x, y| x.0.total_cmp(&y.0));
-        let origin = v[0].0;
         let (mut s, mut e, u, off) = v[0];
         let at = |t: f64, u: [f64; 2], off: f64| [u[0] * t - u[1] * off, u[1] * t + u[0] * off];
         for &(t0, t1, _, _) in &v[1..] {
             if t0 <= e + 1e-7 {
                 e = e.max(t1);
             } else {
-                out.push((at(s, u, off), at(e, u, off), s - origin));
+                out.push((at(s, u, off), at(e, u, off)));
                 (s, e) = (t0, t1);
             }
         }
-        out.push((at(s, u, off), at(e, u, off), s - origin));
+        out.push((at(s, u, off), at(e, u, off)));
     }
     out
 }
 
-/// Pieces joined end to end into lines (a curve's chords one after the other), each with the
-/// phase of its first piece.
-fn chains(runs: Vec<(P2, P2, f64)>) -> Vec<(Vec<P2>, f64)> {
+/// Pieces joined end to end into lines (a curve's chords one after the other), up to a corner
+/// of more than 30 degrees: another edge, its pattern its own.
+fn chains(runs: Vec<(P2, P2)>) -> Vec<Vec<P2>> {
     let key = |p: P2| ((p[0] * 1e6).round() as i64, (p[1] * 1e6).round() as i64);
     // the pieces at each end point
     let mut at: HashMap<(i64, i64), Vec<usize>> = HashMap::default();
@@ -6951,7 +7961,7 @@ fn chains(runs: Vec<(P2, P2, f64)>) -> Vec<(Vec<P2>, f64)> {
             continue;
         }
         used[k] = true;
-        let (a, b, phase) = runs[k];
+        let (a, b) = runs[k];
         // from the end shared with no other piece, when there is one
         let (a, b) = if at[&key(a)].len() == 2 && at[&key(b)].len() != 2 { (b, a) } else { (a, b) };
         let mut line = vec![a, b];
@@ -6959,11 +7969,17 @@ fn chains(runs: Vec<(P2, P2, f64)>) -> Vec<(Vec<P2>, f64)> {
             let end = *line.last().unwrap();
             let next = at.get(&key(end)).and_then(|v| v.iter().copied().find(|&j| !used[j] && v.len() == 2));
             let Some(j) = next else { break };
+            let (p, q) = runs[j];
+            let to = if key(p) == key(end) { q } else { p };
+            let from = line[line.len() - 2];
+            let (d, e) = ([end[0] - from[0], end[1] - from[1]], [to[0] - end[0], to[1] - end[1]]);
+            if d[0] * e[0] + d[1] * e[1] < 0.866 * d[0].hypot(d[1]) * e[0].hypot(e[1]) {
+                break;
+            }
             used[j] = true;
-            let (p, q, _) = runs[j];
-            line.push(if key(p) == key(end) { q } else { p });
+            line.push(to);
         }
-        out.push((line, phase));
+        out.push(line);
     }
     out
 }
@@ -6974,6 +7990,73 @@ const SHARP: f64 = 0.8;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn display_styles() {
+        use sw_format::Surfaces::*;
+        // (as 1383 views of one model say)
+        assert_eq!([0, 1, 2, 4, 7, 8].map(style_of), [None, Some(Wireframe), Some(HiddenLine), Some(Shaded), Some(Consistent), Some(Realistic)]);
+    }
+
+    #[test]
+    fn shaded_faces_lit_as_revit() {
+        // horizontal faces of a plan, no material: 109 with the sun at 30, 134 or so at 85
+        let up = |sun: f64| shade(NO_MATERIAL, [0.0, 0.0, 1.0], 0.2 + 0.00335 * sun)[0];
+        assert_eq!(up(30.0), 109);
+        assert!((132..=134).contains(&up(85.0)));
+        // a face turned from the sun keeps the ambient light only
+        assert_eq!(shade([200; 3], [-1.0, 0.0, 0.0], 0.3), [60; 3]);
+    }
+
+    #[test]
+    fn keynotes_numbered_as_their_sheet() {
+        let drawn = || {
+            let texts = [(9, "B"), (5, "C"), (7, "B")].map(|(id, k)| Text2d { text: format!("{KEY_MARK}{id:020}{KEY_MARK}{k}"), height: 1.0, ..Default::default() });
+            Sheet2d { texts: texts.into(), ..Default::default() }
+        };
+        let texts = |s: &Sheet2d| s.texts.iter().map(|t| t.text.clone()).collect::<Vec<_>>();
+        let mut sheet = drawn();
+        let keys = key_order(&sheet, false);
+        number_keys(&mut sheet, &keys);
+        assert_eq!(texts(&sheet), ["2", "1", "2"]);
+        // a view on no sheet: no number
+        let mut alone = drawn();
+        number_keys(&mut alone, &[]);
+        assert_eq!(texts(&alone), ["", "", ""]);
+    }
+
+    #[test]
+    fn faces_behind_a_point() {
+        let t = [[0.0, 0.0, 1.0], [4.0, 0.0, 1.0], [0.0, 4.0, 3.0]];
+        assert!(super::face_behind(&t, [1.0, 1.0, 1.6]));
+        assert!(!super::face_behind(&t, [1.0, 1.0, 1.4]));
+        assert!(!super::face_behind(&t, [3.0, 3.0, 9.0]));
+    }
+
+    #[test]
+    fn mep_hidden_line_settings() {
+        let mut d = vec![7u8; 5];
+        d.extend(MepHidden::GUID);
+        d.extend(5u32.to_le_bytes());
+        d.extend("Revit".encode_utf16().flat_map(u16::to_le_bytes));
+        d.extend(1u32.to_le_bytes());
+        d.extend([0.0f64, 0.002, 0.0].iter().flat_map(|v| v.to_le_bytes()));
+        d.extend(1234i32.to_le_bytes());
+        d.push(1);
+        assert_eq!(MepHidden::find(&d, 4), Some(MepHidden { draw: true, style: 1234, outside: 0.002 }));
+        assert_eq!(MepHidden::find(&d[..40], 4), None);
+    }
+
+    #[test]
+    fn segment_in_sketched_crop() {
+        // an L: a segment across its notch keeps two parts, one in the notch none
+        let l = [vec![[0.0, 0.0], [3.0, 0.0], [3.0, 3.0], [2.0, 3.0], [2.0, 1.0], [1.0, 1.0], [1.0, 3.0], [0.0, 3.0]]];
+        let p = inside_shape(&l, [-1.0, 2.0], [4.0, 2.0]);
+        assert_eq!(p.len(), 2);
+        assert!((p[0].0 - 0.2).abs() < 1e-9 && (p[0].1 - 0.4).abs() < 1e-9 && (p[1].1 - 0.8).abs() < 1e-9);
+        assert!(inside_shape(&l, [1.2, 2.0], [1.8, 2.0]).is_empty());
+        assert_eq!(inside_shape(&l, [0.2, 0.5], [2.8, 0.5]), vec![(0.0, 1.0)]);
+    }
+
     #[test]
     fn an_area_is_the_face_of_its_boundary_lines() {
         // two rooms side by side (0..10 and 10..20 by 0..10), the middle line stopping 0.3
@@ -6998,6 +8081,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn family_lines_drawn_last_first() {
+        let line = |x: f64| (vec![[x, 0.0], [x, 1.0]], 0.1, [0; 3]);
+        let mut d = crate::rvt_annot::Drawn { strokes: (0..5).map(|x| line(x as f64)).collect(), masks: vec![(2, Vec::new())], ..Default::default() };
+        last_first(&mut d);
+        // the mask still hides the first two
+        assert_eq!(d.strokes.iter().map(|s| s.0[0][0]).collect::<Vec<_>>(), [1.0, 0.0, 4.0, 3.0, 2.0]);
+    }
+
+    #[test]
     fn line_under_a_nearer_line_not_drawn() {
         // two pipes stacked: the lower one is drawn only beyond the upper one's ends
         let segs = [[[0.0, 0.0, 1.0], [10.0, 0.0, 1.0]], [[-2.0, 0.0, 0.0], [12.0, 0.0, 0.0]], [[0.0, 1.0, 0.0], [10.0, 1.0, 0.0]]];
@@ -7013,18 +8105,17 @@ mod tests {
 
     #[test]
     fn dashed_pieces_joined() {
-        // two pieces of one line, touching, and a third further on: two runs, the third's
-        // pattern going on from the line's start
+        // two pieces of one line, touching, and a third further on: two runs
         let runs = collinear_runs(vec![([0.0, 0.0], [1.0, 0.0]), ([2.0, 0.0], [1.0, 0.0]), ([3.0, 0.0], [4.0, 0.0])]);
         assert_eq!(runs.len(), 2);
-        let far = runs.iter().find(|r| r.0[0] > 2.5).unwrap();
-        assert!((far.2 - 3.0).abs() < 1e-9);
-        // chords of a curve chained into one line
-        let pts: Vec<P2> = (0..=4).map(|i| [i as f64, (i * i) as f64]).collect();
-        let pieces: Vec<(P2, P2, f64)> = pts.windows(2).map(|w| (w[0], w[1], 0.0)).collect();
+        // chords of a curve chained into one line, up to a corner
+        let mut pts: Vec<P2> = (0..=4).map(|i| [(i as f64 * 0.2).cos(), (i as f64 * 0.2).sin()]).collect();
+        pts.push([5.0, 5.0]);
+        let pieces: Vec<(P2, P2)> = pts.windows(2).map(|w| (w[0], w[1])).collect();
         let lines = chains(pieces);
-        assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].0.len(), 5);
+        let mut n: Vec<usize> = lines.iter().map(|l| l.len()).collect();
+        n.sort();
+        assert_eq!(n, vec![2, 5]);
     }
 
     #[test]
@@ -7039,7 +8130,7 @@ mod tests {
 
     #[test]
     fn rtf_indents() {
-        assert!((rtf_indent(br"{\rtf1\pard\li720\qc\caps Surpresseur\line x\par}") - 0.5 / 12.0).abs() < 1e-12);
+        assert!((rtf_indent(br"{\rtf1\pard\li720\qc\caps Exemple\line x\par}") - 0.5 / 12.0).abs() < 1e-12);
         assert_eq!(rtf_indent(br"{\rtf1\pard a\line b\par}"), 0.0);
     }
 
@@ -7047,9 +8138,9 @@ mod tests {
     fn rtf_plain() {
         let r = br"{\rtf1\ansi\ansicpg1252\deff0{\fonttbl{\f0\fnil Arial;}}{\colortbl ;\red0\green0\blue0;}\viewkind4\uc1\pard\cf1\f0\fs20 Caf\'e9 \u8364?\par Ligne 2\par}";
         assert_eq!(rtf_text(r), "Café €\nLigne 2");
-        let r = br"{\rtf1\ansi{\fonttbl{\f0\fnil Arial;}}\pard\qc\b\fs40 Base vie \endash  Piste\par 77\~777\par}";
+        let r = br"{\rtf1\ansi{\fonttbl{\f0\fnil Arial;}}\pard\qc\b\fs40 Lorem ip \endash  Dolor\par 12\~345\par}";
         let (t, b, _) = rtf_parse(r);
-        assert_eq!((t, b), ("Base vie \u{2013} Piste\n77\u{a0}777".to_string(), true));
+        assert_eq!((t, b), ("Lorem ip \u{2013} Dolor\n12\u{a0}345".to_string(), true));
         assert!(!rtf_parse(br"{\rtf1 a \b b\b0  cde\par}").1);
         // the last \par ends the last paragraph; an empty one before it stays a line
         assert_eq!(rtf_text(br"{\rtf1 A \par}"), "A");
@@ -7058,9 +8149,9 @@ mod tests {
 
     #[test]
     fn rtf_parts_written_their_own_way() {
-        // "- " plain, "EAU" underlined, " =" plain, a tab, "PARTOUT" bold italic
-        let (t, _, s) = rtf_parse(br"{\rtf1\ansi - {\ul EAU}\ulnone  =\tab\b\i PARTOUT\par}");
-        assert_eq!(t, "- EAU =\tPARTOUT");
+        // "- " plain, "UNE" underlined, " =" plain, a tab, "EXEMPLE" bold italic
+        let (t, _, s) = rtf_parse(br"{\rtf1\ansi - {\ul UNE}\ulnone  =\tab\b\i EXEMPLE\par}");
+        assert_eq!(t, "- UNE =\tEXEMPLE");
         let look: Vec<(usize, bool, bool, bool)> = s.iter().map(|s| (s.len, s.bold, s.italic, s.underline)).collect();
         assert_eq!(look, vec![(2, false, false, false), (3, false, false, true), (3, false, false, false), (7, true, true, false)]);
     }
@@ -7068,13 +8159,22 @@ mod tests {
     #[test]
     fn rtf_capitals_and_superscripts() {
         // (as Revit prints them: ASCII letters in capitals, the accented ones kept)
-        let (t, _, _) = rtf_parse(br"{\rtf1\ansi\pard\b TUYAUTERIE 05\par \b0\caps Cuivre R\'e9gulateur\caps0  x\par}");
-        assert_eq!(t, "TUYAUTERIE 05\nCUIVRE R\u{e9}GULATEUR x");
-        // "22 040 m" "3" "/h": the 3 a superscript part of its own
-        let (t, _, s) = rtf_parse(br"{\rtf1\ansi\pard\cf1\fs24 22 040 m\super 3\nosupersub /h\par}");
-        assert_eq!(t, "22 040 m3/h");
+        let (t, _, _) = rtf_parse(br"{\rtf1\ansi\pard\b EXEMPLE 12\par \b0\caps Texte abr\'e9g\'e9\caps0  x\par}");
+        assert_eq!(t, "EXEMPLE 12\nTEXTE ABR\u{e9}G\u{e9} x");
+        // "12 345 m" "3" "/h": the 3 a superscript part of its own
+        let (t, _, s) = rtf_parse(br"{\rtf1\ansi\pard\cf1\fs24 12 345 m\super 3\nosupersub /h\par}");
+        assert_eq!(t, "12 345 m3/h");
         let parts: Vec<(usize, i8)> = s.iter().map(|s| (s.len, s.script)).collect();
         assert_eq!(parts, vec![(8, 0), (1, 1), (2, 0)]);
+    }
+
+    #[test]
+    fn plan_marks_sections_down_to_its_depth() {
+        let inf = f64::NEG_INFINITY;
+        // across the cut plane; wholly below it, within the depth or past it; above it
+        assert!(reaches((10.0, -5.0), 0.0, 4.0));
+        assert!(reaches((-5.0, 10.0), inf, 40.0) && reaches((1.0, 3.0), 0.0, 4.0));
+        assert!(!reaches((-5.0, -1.0), 0.0, 4.0) && !reaches((5.0, 9.0), 0.0, 4.0));
     }
 
     #[test]
@@ -7103,6 +8203,22 @@ mod tests {
     }
 
     #[test]
+    fn caps_that_touch_have_no_diagonal() {
+        // two squares of one plane, back to back, each cut along the same diagonal
+        let sq = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
+        let of = |tris: &[[usize; 3]]| -> Vec<([V3; 2], V3, i64)> {
+            let up = |t: &[usize; 3]| if (t[1] + 4 - t[0]) % 4 < (t[2] + 4 - t[0]) % 4 { 1.0 } else { -1.0 };
+            tris.iter().flat_map(|t| (0..3).map(move |k| ([sq[t[k]], sq[t[(k + 1) % 3]]], [0.0, 0.0, up(t)], 0))).collect()
+        };
+        let diagonal = |e: &[([V3; 2], V3, i64)]| (0..e.len()).filter(|&i| { let d = sub(e[i].0[0], e[i].0[1]); d[0].abs() + d[1].abs() > 1.5 }).collect::<Vec<_>>();
+        let both = of(&[[0, 1, 2], [0, 2, 3], [0, 2, 1], [0, 3, 2]]);
+        assert!(inside_caps(diagonal(&both).into_iter(), &both));
+        // the outline of one: a triangle on one side only
+        let one = of(&[[0, 1, 2], [0, 2, 1]]);
+        assert!(!inside_caps(diagonal(&one).into_iter(), &one));
+    }
+
+    #[test]
     fn cube_feature_edges() {
         let mut pos = Vec::new();
         let mut tri = Vec::new();
@@ -7113,5 +8229,63 @@ mod tests {
         assert!(sharp.iter().all(|e| e.1 == -1));
         // the diagonals of its faces join coplanar triangles: neither edges nor silhouettes
         assert!(smooth.is_empty());
+    }
+
+    /// Solids reaching a plan's depth are in, those stopping under it out, either way up.
+    #[test]
+    fn solids_under_the_depth() {
+        let k = Clip { orig: [0.0; 3], ax: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], lo: [0.0; 3], hi: [9.0, 9.0, 0.0] };
+        assert!(under_depth(0.16, 0.3, &k, true) && !under_depth(1e-6, 0.3, &k, true));
+        assert!(under_depth(-0.3, -0.16, &k, false) && !under_depth(-0.3, -1e-6, &k, false));
+    }
+
+    /// Hatch lines pass through their origin.
+    #[test]
+    fn hatch_from_origin() {
+        let sq = [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]];
+        let edges: Vec<[P2; 2]> = (0..4).map(|i| [sq[i], sq[(i + 1) % 4]]).collect();
+        let ys: Vec<f64> = hatch_at(&edges, 1.0, 0.0, [9.0, -7.75]).iter().map(|l| l.0[1]).collect();
+        assert_eq!(ys, [0.25, 1.25, 2.25, 3.25]);
+    }
+
+    /// A flexible duct's folds: evenly along it, across it, its zigzag sides joined.
+    #[test]
+    fn flex_folds() {
+        let path = [[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [10.0, 0.0, 0.0]];
+        let l = flex_pattern(&path, 2.0, 0, 0.99);
+        assert_eq!((l.len(), l[3]), (11, [[3.0, 2.0, 0.0], [3.0, -2.0, 0.0]]));
+        let z = flex_pattern(&path, 2.0, 3, 0.99);
+        assert_eq!((z.len(), z[1]), (21 + 40, [[0.5, 1.5, 0.0], [0.5, -1.5, 0.0]]));
+        assert!(flex_pattern(&[[0.0; 3], [0.0, 0.0, 9.0]], 2.0, 0, 1.0).is_empty());
+    }
+
+    /// A type's extents read as its family document's: a flipped one turned back, a longer one
+    /// kept as it is.
+    #[test]
+    fn type_extents_unflipped() {
+        let doc = [-1.0, 0.0, 1.0, 3.0];
+        assert!(same_box(&unflipped(&[-1.0, -3.0, 1.0, 0.0], &doc), &doc));
+        assert_eq!(unflipped(&[-5.0, 0.0, 5.0, 3.0], &doc), [-5.0, 0.0, 5.0, 3.0]);
+    }
+
+    /// A riser's symbol: type 7 fills under "\\", 5 under "/", 9 is a Y, 12 the left of a yin yang.
+    #[test]
+    fn rise_and_drop_symbols() {
+        let area = |t: &[[[f64; 2]; 3]]| t.iter().map(|[a, b, c]| ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs() * 0.5).sum::<f64>();
+        let rect = Some([[-2.0, -1.0], [2.0, -1.0], [2.0, 1.0], [-2.0, 1.0]]);
+        let (l, f) = super::rise_drop(7, [0.0; 2], 2.0, rect);
+        assert_eq!(l, vec![[[-2.0, 1.0], [2.0, -1.0]]]);
+        assert_eq!(f, vec![[[-2.0, 1.0], [-2.0, -1.0], [2.0, -1.0]]]);
+        // the same whatever corner the section starts from
+        assert_eq!(super::rise_drop(7, [0.0; 2], 2.0, Some([[2.0, 1.0], [2.0, -1.0], [-2.0, -1.0], [-2.0, 1.0]])).0, l);
+        assert_eq!(super::rise_drop(5, [0.0; 2], 2.0, rect).0, vec![[[-2.0, -1.0], [2.0, 1.0]]]);
+        let (y, none) = super::rise_drop(9, [0.0; 2], 2.0, rect);
+        assert_eq!((y[1], none.len()), ([[0.0, 0.0], [2.0, -1.0]], 0));
+        // half the disc, each
+        for k in [5, 7, 12] {
+            let half = area(&super::rise_drop(k, [3.0, 4.0], 1.0, None).1);
+            assert!((half - std::f64::consts::FRAC_PI_2).abs() < 0.03, "{k}: {half}");
+        }
+        assert!(super::rise_drop(11, [0.0; 2], 1.0, None).1.is_empty());
     }
 }

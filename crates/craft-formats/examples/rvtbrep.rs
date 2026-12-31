@@ -35,7 +35,7 @@ fn main() {
             if let Ok(p) = std::env::var("BREP_SHOW") {
                 if sc.name(t).contains(p.as_str()) {
                     for o in tr.objs.iter().filter(|o| { let n = sc.name(o.tag); !matches!(n, "Plane" | "Face" | "Edge" | "EdgeLoop" | "GLine") }).take(40) {
-                        println!("  {} {} {:?}", tr.id, sc.name(o.tag), o.fields.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>());
+                        println!("  {} {} {:?}", tr.id, sc.name(o.tag), o.fields.iter().map(|(n, _)| *n).collect::<Vec<_>>());
                     }
                 }
             }

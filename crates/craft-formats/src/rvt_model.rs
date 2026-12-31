@@ -453,6 +453,9 @@ pub fn category(cat: i64) -> Option<(&'static str, [f32; 4])> {
         -2008016 => ("Accessoires de gaine", c(0x6a, 0x9f, 0xd4, 1.0)),
         -2008020 => ("Gaines souples", c(0x6a, 0x9f, 0xd4, 1.0)),
         -2008050 => ("Canalisations souples", c(0x4f, 0xa8, 0x6b, 1.0)),
+        -2008122 => ("Isolations des canalisations", c(0x4f, 0xa8, 0x6b, 1.0)),
+        -2008123 => ("Isolations des gaines", c(0x6a, 0x9f, 0xd4, 1.0)),
+        -2008124 => ("Revêtements des gaines", c(0x6a, 0x9f, 0xd4, 1.0)),
         -2008055 => ("Accessoires de canalisation", c(0x4f, 0xa8, 0x6b, 1.0)),
         -2008126 => ("Raccords de chemin de câbles", c(0xe0, 0xa0, 0x40, 1.0)),
         -2008128 => ("Raccords de conduit", c(0xe0, 0xa0, 0x40, 1.0)),
@@ -505,15 +508,21 @@ pub fn push_box(b: &ElemBox, pos: &mut Vec<[f32; 3]>, tri: &mut Vec<[u32; 3]>) {
 /// entry is `[u32] guid id created modified dependent type deleted name`; user worksets are
 /// type 0.
 pub fn worksets(p: &[u8]) -> HashMap<[u8; 16], u32> {
+    workset_table(p).into_iter().map(|(g, id, _)| (g, id)).collect()
+}
+
+/// Same, with their names.
+pub fn workset_table(p: &[u8]) -> Vec<([u8; 16], u32, String)> {
     let u = |i: usize| u32::from_le_bytes(p[i..i + 4].try_into().unwrap());
-    let mut out = HashMap::default();
+    let mut out = Vec::new();
     let mut i = 6;
     while i + 45 <= p.len() {
         let len = u(i + 41) as usize;
         if len > 4096 || i + 45 + 2 * len > p.len() {
             break;
         }
-        out.insert(p[i + 4..i + 20].try_into().unwrap(), u(i + 20));
+        let name: Vec<u16> = p[i + 45..i + 45 + 2 * len].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        out.push((p[i + 4..i + 20].try_into().unwrap(), u(i + 20), String::from_utf16_lossy(&name)));
         i += 45 + 2 * len;
     }
     out
@@ -560,7 +569,7 @@ mod tests {
     fn worksets_and_elements() {
         // partition table: header, then [u32] guid id created modified dependent type deleted name
         let mut p = vec![0x40, 0x0c, 1, 0, 0, 0];
-        for (g, id, name) in [(7u8, 0u32, "A"), (9, 681, "MF_Fire")] {
+        for (g, id, name) in [(7u8, 0u32, "A"), (9, 681, "WS_Fire")] {
             p.extend(1u32.to_le_bytes());
             p.extend([g; 16]);
             for v in [id, 1, 1, u32::MAX, 0] {
@@ -574,7 +583,7 @@ mod tests {
         assert_eq!((ws.get(&[7; 16]), ws.get(&[9; 16])), (Some(&0), Some(&681)));
         // element table: the element id is the second one of each record
         let mut e = vec![0xab, 0x05, 0xa4, 0x4e, 2, 0];
-        for (first, id, w) in [(1i64, 1i64, 0u32), (5, 1576636, 681)] {
+        for (first, id, w) in [(1i64, 1i64, 0u32), (5, 1234567, 681)] {
             e.extend(first.to_le_bytes());
             e.extend([0u8; 12]);
             e.extend(id.to_le_bytes());
@@ -582,7 +591,7 @@ mod tests {
             e.extend(w.to_le_bytes());
         }
         let el = elem_worksets(&e, &ws);
-        assert_eq!((el.get(&1576636), el.get(&1), el.get(&5)), (Some(&681), Some(&0), Some(&681)));
+        assert_eq!((el.get(&1234567), el.get(&1), el.get(&5)), (Some(&681), Some(&0), Some(&681)));
         // 4-byte ids (central models): the element id first
         let mut e4 = vec![0xd0, 0x04, 0x58, 0x64, 2, 0];
         for (id, other, w) in [(1u32, 1u32, 0u32), (1777890, 7, 681), (2, 2, 681), (3, 3, 0), (4, 4, 681), (5, 5, 0)] {

@@ -4,12 +4,13 @@
 use crate::camera::Camera;
 use crate::measure::{self, MeasureState};
 use crate::render::{GpuScene, InstanceDesc};
+use crate::sheet_gpu::SheetGpu;
 use glam::{Mat4, Vec3};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
-use sw_format::Scene;
+use sw_format::{OnDemand, Scene, Sheet2d, Surfaces, ViewStyle};
 
 pub type LoadResult = Result<Scene, String>;
 
@@ -135,6 +136,9 @@ pub struct Document {
     pub preview: Option<egui::TextureHandle>,
     /// Images placed on the Revit sheets (rendered views), by sheet id, in `Sheet2d.images` order.
     pub sheet_tex: std::collections::HashMap<i64, Vec<egui::TextureHandle>>,
+    /// The lines and fills of the last ones shown, on the GPU (None: refused).
+    pub sheet_gpu: std::collections::HashMap<i64, Option<Arc<SheetGpu>>>,
+    drawn: DrawnViews,
     /// Zoom and pan of the open sheet (2D only; the 3D camera is not touched).
     pub sheet_cam: (f32, egui::Vec2),
     /// The open Revit view's region (crop region × depth, display coordinates): fitting frames
@@ -148,6 +152,10 @@ pub struct Document {
     pub view_hide: std::collections::HashSet<usize>,
     /// Show the whole model while a view is open (the view clip and `view_hide` are ignored).
     pub view_clip_off: bool,
+    /// How the opened Revit 3D view shows the model (its edges as switched since).
+    pub view_style: Option<ViewStyle>,
+    /// The viewer's own display settings instead, while the view is open.
+    pub view_style_off: bool,
     pub needs_fit: bool,
     pub cam_goal: Option<(f32, f32)>,
     pub tree_filter: String,
@@ -311,11 +319,15 @@ impl Document {
             mesh_va: Vec::new(),
             preview: None,
             sheet_tex: Default::default(),
+            sheet_gpu: Default::default(),
+            drawn: Default::default(),
             sheet_cam: (1.0, egui::Vec2::ZERO),
             view_box: None,
             view_clip: None,
             view_hide: Default::default(),
             view_clip_off: false,
+            view_style: None,
+            view_style_off: false,
             needs_fit: true,
             cam_goal: None,
             tree_filter: String::new(),
@@ -415,18 +427,8 @@ impl Document {
             self.preview = Some(ctx.load_texture(format!("preview-{}", self.id), img, egui::TextureOptions::LINEAR));
         }
         self.sheet_tex.clear();
-        for sh in &scene.sheets {
-            let tex = sh
-                .images
-                .iter()
-                .enumerate()
-                .map(|(k, i)| {
-                    let img = egui::ColorImage::from_rgba_unmultiplied([i.image.width as usize, i.image.height as usize], &i.image.pixels);
-                    ctx.load_texture(format!("sheet-{}-{}-{k}", self.id, sh.id), img, egui::TextureOptions::LINEAR)
-                })
-                .collect();
-            self.sheet_tex.insert(sh.id, tex);
-        }
+        self.sheet_gpu.clear();
+        self.drawn = Default::default();
         let before = crate::crash::gpu_errors().0;
         let up = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| GpuScene::upload(device, &scene)));
         let (after, msg) = crate::crash::gpu_errors();
@@ -456,15 +458,49 @@ impl Document {
         use sw_format::BrowserKind as K;
         self.scene.as_ref().and_then(|s| s.browser.get(row)).is_some_and(|r| {
             matches!(r.kind, K::Sheet | K::Drafting | K::Legend | K::Schedule)
-                || self.scene.as_ref().is_some_and(|s| s.sheets.iter().any(|x| x.id == r.id) && !(self.view_3d && s.view_frames.iter().any(|f| f.id == r.id)))
+                || self.scene.as_ref().is_some_and(|s| self.has_drawing(r.id) && !(self.view_3d && s.view_frames.iter().any(|f| f.id == r.id)))
         })
+    }
+
+    /// Whether a sheet or view has a 2D drawing, already made or made when it is opened.
+    pub fn has_drawing(&self, id: i64) -> bool {
+        self.scene.as_ref().is_some_and(|s| s.sheets.iter().any(|x| x.id == id) || s.on_demand.as_ref().is_some_and(|o| o.ids.contains(&id)))
+    }
+
+    /// The 2D drawing of a sheet or view, with its images, lines and fills on the GPU. None while it is being
+    /// drawn in the background, or when it has none (`has_drawing` tells which).
+    pub fn drawing(&mut self, id: i64, ctx: &egui::Context, rs: &egui_wgpu::RenderState) -> Option<Arc<Sheet2d>> {
+        let s = self.scene.as_mut()?;
+        let sh = match s.sheets.iter().find(|x| x.id == id) {
+            Some(sh) => sh.clone(),
+            None => {
+                let ctx = ctx.clone();
+                self.drawn.get(s.on_demand.as_mut()?, id, move || ctx.request_repaint(), |old| {
+                    self.sheet_tex.remove(&old);
+                })?
+            }
+        };
+        self.sheet_tex.entry(id).or_insert_with(|| {
+            let tex = |(k, i): (usize, &sw_format::Image2d)| {
+                let img = egui::ColorImage::from_rgba_unmultiplied([i.image.width as usize, i.image.height as usize], &i.image.pixels);
+                ctx.load_texture(format!("sheet-{}-{id}-{k}", self.id), img, egui::TextureOptions::LINEAR)
+            };
+            sh.images.iter().enumerate().map(tex).collect()
+        });
+        if !self.sheet_gpu.contains_key(&id) {
+            if self.sheet_gpu.len() >= DrawnViews::KEPT {
+                self.sheet_gpu.clear();
+            }
+            self.sheet_gpu.insert(id, SheetGpu::new(&rs.device, rs.target_format, &sh).map(Arc::new));
+        }
+        Some(sh)
     }
 
     /// Whether the open view (`view_ctx`) has both a 2D drawing and a 3D frame (a plan or a
     /// section), so that it can be switched between them.
     pub fn view_switchable(&self) -> bool {
         let Some(id) = self.view_ctx.and_then(|i| self.scene.as_ref().and_then(|s| s.browser.get(i))).map(|r| r.id) else { return false };
-        self.scene.as_ref().is_some_and(|s| s.sheets.iter().any(|x| x.id == id) && s.view_frames.iter().any(|f| f.id == id))
+        self.scene.as_ref().is_some_and(|s| self.has_drawing(id) && s.view_frames.iter().any(|f| f.id == id))
     }
 
     /// Can this browser row be opened like a Revit view (double-click in Revit)?
@@ -513,6 +549,8 @@ impl Document {
         self.view_clip = None;
         self.view_hide.clear();
         self.view_clip_off = false;
+        self.view_style = None;
+        self.view_style_off = false;
         let id =self.scene.as_ref().and_then(|s| s.browser.get(row)).map_or(-1, |r| r.id);
         let up_z = self.scene.as_ref().is_some_and(|s| s.up_z);
         let frame = self.scene.as_ref().and_then(|s| s.view_frames.iter().find(|f| f.id == id)).cloned();
@@ -534,6 +572,7 @@ impl Document {
                 (ax.map(|a| a.to_array()), std::array::from_fn(|k| base[k] + c.lo[k]), std::array::from_fn(|k| base[k] + c.hi[k]))
             });
             self.view_hide = f.hide.iter().copied().collect();
+            self.view_style = f.style.filter(|_| kind == K::View3d);
         }
         self.update_visibility();
         if let Some(((y, p), ortho)) = goal {
@@ -549,6 +588,16 @@ impl Document {
         }
     }
 
+    /// The display style in force: the opened view's, unless switched off.
+    pub fn style(&self) -> Option<ViewStyle> {
+        self.view_style.filter(|_| !self.view_style_off)
+    }
+
+    /// Whether edges are drawn: as the opened view says, else as the settings (`edges`).
+    pub fn edges_on(&self, edges: bool) -> bool {
+        self.style().map_or(edges, |v| v.edges)
+    }
+
     /// Back to the whole model in 3D.
     pub fn leave_view(&mut self) {
         self.view_ctx = None;
@@ -557,6 +606,7 @@ impl Document {
         self.view_clip = None;
         self.view_hide.clear();
         self.view_clip_off = false;
+        self.view_style = None;
         self.update_visibility();
         self.cam_goal = Some((45f32.to_radians(), 35.264f32.to_radians()));
         self.needs_fit = true;
@@ -897,6 +947,8 @@ impl Document {
         } else {
             Default::default()
         };
+        let style = self.style().map(|v| v.surfaces);
+        let blank = style == Some(Surfaces::HiddenLine);
         let (Some(s), Some(gs)) = (&self.scene, self.gpu.as_mut()) else { return };
         if self.instances_dirty {
             self.instances_dirty = false;
@@ -913,13 +965,13 @@ impl Document {
                 } else {
                     [0.0; 4]
                 };
-                let color = c.color.or(s.meshes[mi].color).map(|c| [c[0], c[1], c[2], 1.0]).unwrap_or([0.0; 4]);
+                let color = Some([1.0; 4]).filter(|_| blank && !s.see_through.contains(&mi)).or(c.color).or(s.meshes[mi].color).map(|c| [c[0], c[1], c[2], 1.0]).unwrap_or([0.0; 4]);
                 // material transparency (glass in IFC / glTF / VRML) multiplies the viewer opacity
                 let mat_alpha = c.color.or(s.meshes[mi].color).map(|c| c[3]).unwrap_or(1.0).clamp(0.05, 1.0);
-                let opacity = effective_opacity(&self.asm, i, &sel) * mat_alpha;
+                let (opacity, edge_opacity) = opacities(style, effective_opacity(&self.asm, i, &sel), mat_alpha, s.see_through.contains(&mi));
                 let center = self.acc[i].transform_point3(self.asm.center0[i]).to_array();
                 let edge = s.edge_colors.get(&mi).map_or(0.0, |c| ((c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32) as f32 + 1.0);
-                items.push(InstanceDesc { mesh: mi, model: self.display[i].to_cols_array(), tint, color, opacity, center, edge });
+                items.push(InstanceDesc { mesh: mi, model: self.display[i].to_cols_array(), tint, color, opacity, edge_opacity, center, edge });
             }
             gs.set_instances(device, items);
         }
@@ -1158,9 +1210,91 @@ fn view_yaw_pitch(f: Vec3, up: Vec3) -> Option<(f32, f32)> {
     Some((yaw.to_degrees(), pitch.to_degrees()))
 }
 
+/// The views drawn when they are opened, in the background: the last few are kept.
+#[derive(Default)]
+struct DrawnViews {
+    /// The latest shown last.
+    kept: Vec<Arc<Sheet2d>>,
+    /// The view being drawn (one at a time) and where its drawing arrives.
+    busy: Option<(i64, mpsc::Receiver<Option<Sheet2d>>)>,
+}
+
+impl DrawnViews {
+    /// Most drawings kept (the largest take some hundred megabytes).
+    const KEPT: usize = 4;
+
+    /// View `id`'s drawing, begun if need be (`done` called when it ends); `forget` is told the
+    /// ones let go. A view that shows nothing leaves `views`: it opens in 3D.
+    fn get(&mut self, views: &mut OnDemand, id: i64, done: impl FnOnce() + Send + 'static, mut forget: impl FnMut(i64)) -> Option<Arc<Sheet2d>> {
+        if let Some((of, rx)) = &self.busy {
+            let got = match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => None,
+                r => Some(r.ok().flatten()),
+            };
+            match got {
+                None => {}
+                Some(None) => {
+                    views.ids.retain(|v| v != of);
+                    self.busy = None;
+                }
+                Some(Some(sh)) => {
+                    self.kept.push(Arc::new(sh));
+                    if self.kept.len() > Self::KEPT {
+                        forget(self.kept.remove(0).id);
+                    }
+                    self.busy = None;
+                }
+            }
+        }
+        if let Some(i) = self.kept.iter().position(|s| s.id == id) {
+            self.kept[i..].rotate_left(1);
+            return self.kept.last().cloned();
+        }
+        if self.busy.is_none() && views.ids.contains(&id) {
+            let (tx, rx) = mpsc::channel();
+            let draw = views.draw.clone();
+            // (not spawned: `rx` is closed, the view opens in 3D)
+            let _ = std::thread::Builder::new().name("view".into()).spawn(move || {
+                let _ = tx.send(draw(id));
+                done();
+            });
+            self.busy = Some((id, rx));
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod view_tests {
     use super::*;
+
+    #[test]
+    fn views_drawn_when_opened() {
+        // (view 9 shows nothing)
+        let mut views = OnDemand { ids: (1..=9).collect(), draw: Arc::new(|id| (id != 9).then(|| Sheet2d { id, ..Default::default() })) };
+        let (mut d, mut gone) = (DrawnViews::default(), vec![]);
+        let mut open = |d: &mut DrawnViews, id: i64| loop {
+            let (tx, rx) = mpsc::channel();
+            if let Some(s) = d.get(&mut views, id, move || drop(tx.send(())), |v| gone.push(v)) {
+                return Some(s.id);
+            }
+            if !views.ids.contains(&id) {
+                return None;
+            }
+            let _ = rx.recv();
+        };
+        // one shown again is kept longer than those not shown since
+        assert_eq!([1, 2, 3, 4, 1, 5, 9].map(|id| open(&mut d, id)), [Some(1), Some(2), Some(3), Some(4), Some(1), Some(5), None]);
+        assert_eq!(d.kept.iter().map(|s| s.id).collect::<Vec<_>>(), [3, 4, 1, 5]);
+        assert_eq!((gone, views.ids), (vec![2], (1..=8).collect()));
+    }
+
+    #[test]
+    fn transparent_materials_by_style() {
+        assert_eq!(opacities(None, 0.5, 0.5, true), (0.25, 0.25));
+        assert_eq!(opacities(Some(Surfaces::Shaded), 0.5, 0.5, true), (0.25, 0.5));
+        assert_eq!([false, true].map(|t| opacities(Some(Surfaces::HiddenLine), 1.0, 0.5, t)), [(1.0, 1.0), (0.09, 1.0)]);
+    }
 
     #[test]
     fn revit_view_directions() {
@@ -1183,6 +1317,18 @@ mod view_tests {
         check(f, (Vec3::Y - f * f.y).normalize());
         // ceiling plan, from below
         check(-Vec3::Y, -Vec3::Z);
+    }
+}
+
+/// Opacity of a part's faces and of its edges, from the viewer's (`own`) and its material's. As
+/// Revit shows it in a view's display style: edges do not fade with the material, and a hidden
+/// line view draws every material opaque, but those that hide nothing (`see_through`): a tint of
+/// 9 %, as printed for two materials, 75 and 85 % transparent.
+fn opacities(style: Option<Surfaces>, own: f32, material: f32, see_through: bool) -> (f32, f32) {
+    match style {
+        None => (own * material, own * material),
+        Some(Surfaces::HiddenLine) => (if see_through { 0.09 * own } else { own }, own),
+        Some(_) => (own * material, own),
     }
 }
 

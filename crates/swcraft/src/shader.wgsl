@@ -49,7 +49,7 @@ struct VsIn {
     @location(5) m3: vec4<f32>,
     @location(6) tint: vec4<f32>,
     @location(7) color: vec4<f32>,
-    // x: opacity
+    // x: opacity, w: opacity of the edges
     @location(8) extra: vec4<f32>,
     @location(9) uv: vec2<f32>,
 };
@@ -180,7 +180,7 @@ fn vs_edge(v: VsIn) -> EdgeOut {
     c = vec4<f32>(c.xy + pass_.offset.xy * px * c.w, c.z, c.w);
     o.clip = c;
     o.p_world = world.xyz;
-    o.opacity = v.extra.x;
+    o.opacity = v.extra.w;
     o.edge = v.extra.z;
     return o;
 }

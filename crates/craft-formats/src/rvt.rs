@@ -13,6 +13,7 @@
 use crate::{empty_scene, rvt_model};
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 use sw_format::{Rgba, Scene};
 
 const MAX_SMALL: u64 = 32 << 20;
@@ -244,6 +245,8 @@ pub fn load(path: &Path, opts: &crate::Options) -> Result<Scene, String> {
     // and the sheets' 2D content
     let mut sheets = crate::rvt_sheet::Sheets::default();
     sheets.french = french;
+    // and what each element is (type, level, system…), its parameters
+    sheets.params.ids.french = french;
     let mut sheet_ids: Vec<(i64, String, String)> = Vec::new();
     let t1 = std::time::Instant::now();
     if !family {
@@ -252,7 +255,9 @@ pub fn load(path: &Path, opts: &crate::Options) -> Result<Scene, String> {
         let mut sizes = names.iter().filter(|(n, _)| n.starts_with("Partitions/")).map(|(_, l)| *l);
         let report = stage(STAGES[1], STAGES[2], "Lecture des vues et des formes…");
         report(0.0);
+        let mut id_width = 4;
         let mut each = |sc: &crate::rvt_browser::Schema, d: &[u8], w: usize| {
+            id_width = w;
             // a partition's share: decompressed and scanned for the views (before this call),
             // then its elements by position in it
             let size = sizes.next().unwrap_or(0);
@@ -261,7 +266,8 @@ pub fn load(path: &Path, opts: &crate::Options) -> Result<Scene, String> {
             report(from + share * 0.4);
             let (step, mut next) = ((d.len() / 200).max(1), 0);
             let (a, b) = (crate::rvt_shape::Shapes::wants(sc), crate::rvt_sheet::Sheets::wants(sc));
-            crate::rvt_geom::elements(sc, d, w, &|t| a[t as usize] || b[t as usize], |at, t, _, tr| {
+            let c = crate::rvt_params::Params::wants(sc);
+            crate::rvt_geom::elements_par(sc, d, w, &|t| a[t as usize] || b[t as usize] || c[t as usize], |at, t, _, tr| {
                 if at >= next {
                     next = at + step;
                     report(from + share * (0.4 + 0.6 * at as f32 / d.len().max(1) as f32));
@@ -271,6 +277,9 @@ pub fn load(path: &Path, opts: &crate::Options) -> Result<Scene, String> {
                 }
                 if b[t as usize] {
                     sheets.take(sc, t, &tr);
+                }
+                if c[t as usize] {
+                    sheets.params.take(sc, t, &tr);
                 }
             });
         };
@@ -285,6 +294,10 @@ pub fn load(path: &Path, opts: &crate::Options) -> Result<Scene, String> {
             rvt_model::read_stream(&mut cf, "/Global/ElemTable", 256 << 20, 256 << 20, |_| true),
         ) {
             sheets.set_worksets(&p.data, &e.data);
+            sheets.params.ids.worksets = rvt_model::workset_table(&p.data).into_iter().map(|w| (w.1, w.2)).collect();
+        }
+        if let Some(g) = rvt_model::read_stream(&mut cf, "/Global/Latest", 256 << 20, 256 << 20, |_| true) {
+            sheets.set_mep_hidden(&g.data, id_width);
         }
     } else if let Some(f) = rvt_model::read_stream(&mut cf, "/Formats/Latest", 64 << 20, 64 << 20, |_| true).filter(|f| f.verified > 0) {
         let sc = crate::rvt_browser::Schema::parse(&f.data);
@@ -315,6 +328,7 @@ pub fn load(path: &Path, opts: &crate::Options) -> Result<Scene, String> {
         }
         Err(_) => Default::default(),
     };
+    let mut stand_ins = crate::det::HashSet::default();
     if let Ok(b) = &boxes {
         // planting and entourage carry no mesh: a simple stand-in fitted to their box
         for b in b.iter().filter(|b| b.id != 0) {
@@ -323,6 +337,7 @@ pub fn load(path: &Path, opts: &crate::Options) -> Result<Scene, String> {
             }
             if let Some(m) = crate::rvt_shape::proxy(b.category, b.min, b.max) {
                 meshes.insert(b.id, m);
+                stand_ins.insert(b.id);
             }
         }
     }
@@ -348,25 +363,17 @@ pub fn load(path: &Path, opts: &crate::Options) -> Result<Scene, String> {
         }
     }
     // the model elements' edges, as the views see them (the sheets' views, plans and sections)
-    let model: Vec<(i64, i64, [f64; 3], [f64; 3], Option<&crate::rvt_shape::Mesh>)> = match &boxes {
-        Ok(b) if !family => b.iter().filter(|b| rvt_model::category_in(b.category, false).is_some()).map(|b| (b.id, b.category, b.min, b.max, meshes.get(&b.id))).collect(),
-        _ => vec![],
-    };
-    let te = std::time::Instant::now();
-    let edges = crate::rvt_sheet::Edges::new(&model);
-    if times {
-        eprintln!("  edges of {} elements: {:.1}s", model.len(), te.elapsed().as_secs_f64());
-    }
+    // (shared with the views drawn once opened)
+    let meshes: crate::det::HashMap<i64, Arc<crate::rvt_shape::Mesh>> = meshes.into_iter().map(|(id, m)| (id, Arc::new(m))).collect();
+    let model = boxes.iter().filter(|_| !family).flatten().filter(|b| rvt_model::category_in(b.category, false).is_some());
+    let mut edges = crate::rvt_sheet::Edges::new(model.map(|b| (b.id, b.category, b.min, b.max, meshes.get(&b.id).cloned())));
     if !sheet_ids.is_empty() {
-        s.sheets = sheets.finish_edges(&sheet_ids, &edges, &stage(STAGES[3], STAGES[4], "Feuilles…"));
+        s.sheets = sheets.finish_edges(&sheet_ids, &edges, &stage(STAGES[3], STAGES[4], "Feuilles…")).into_iter().map(Arc::new).collect();
     }
-    // schedules: their stored table
-    stage(STAGES[4], STAGES[5], "Nomenclatures et vues de dessin…")(0.0);
-    let schedules: Vec<i64> = s.browser.iter().filter(|r| r.kind == sw_format::BrowserKind::Schedule && r.id > 0).map(|r| r.id).collect();
-    s.sheets.extend(sheets.schedules(&schedules));
+    stage(STAGES[4], STAGES[5], "Vues de dessin…")(0.0);
     // drafting views and legends: their own drawing
     let drawings: Vec<i64> = s.browser.iter().filter(|r| matches!(r.kind, sw_format::BrowserKind::Drafting | sw_format::BrowserKind::Legend) && r.id > 0).map(|r| r.id).collect();
-    s.sheets.extend(sheets.drawings(&drawings));
+    s.sheets.extend(sheets.drawings(&drawings).into_iter().map(Arc::new));
     if !family {
         // how each view looks at the model (Revit view direction, crop region)
         let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
@@ -405,11 +412,32 @@ pub fn load(path: &Path, opts: &crate::Options) -> Result<Scene, String> {
     let report = stage(STAGES[5], STAGES[6], "Assemblage de la scène…");
     report(0.0);
     let mut owners = Vec::new();
+    // each face in its material's colour, Revit's default grey when it has none
+    // (a family file and the stand-ins keep their category's)
+    let paint = |b: &rvt_model::ElemBox, m: &crate::rvt_shape::Mesh, t: usize| {
+        let layer = || {
+            let l = sheets.params.ids.layer_materials(b.id).filter(|_| m.runs.is_empty())?;
+            let [p, q, r] = m.tri[t].map(|i| glam::Vec3::from(m.pos[i as usize]));
+            sheets.material(l[((q - p).cross(r - p).normalize_or_zero().z < -0.5) as usize])
+        };
+        (!family && !stand_ins.contains(&b.id)).then(|| layer().or_else(|| sheets.face_material(b.id, b.category, m, t)).unwrap_or((crate::rvt_sheet::NO_MATERIAL, 100)))
+    };
     let (n, shaped) = match &boxes {
-        Ok(b) => build_boxes(&mut s, b, &meshes, family, &mut owners, &report),
+        Ok(b) => build_boxes(&mut s, b, &meshes, family, &paint, &mut owners, &report),
         Err(_) => (0, 0),
     };
-    // MEP elements in their system's colour, as Revit draws them
+    // each element's component by its family and type, with what it is
+    if !family {
+        for g in owners.chunk_by(|a, b| (a.1, a.2) == (b.1, b.2)).filter(|g| g[0].1 != 0) {
+            let (first, id, cat) = g[0];
+            let (label, rows) = sheets.params.ids.of(id, rvt_model::category(cat).map_or("", |c| c.0), sheets.workset(id));
+            for (k, o) in g.iter().enumerate() {
+                s.components[o.0].name = if k == 0 { label.clone() } else { format!("{label} ({})", k + 1) };
+            }
+            s.identity.insert(first, rows);
+        }
+    }
+    // the edges of MEP elements in their system's colour, as Revit draws them
     // (only an element's own mesh: the box stand-ins share theirs with the category)
     let mut users: crate::det::HashMap<usize, usize> = Default::default();
     for c in &s.components {
@@ -417,37 +445,58 @@ pub fn load(path: &Path, opts: &crate::Options) -> Result<Scene, String> {
             *users.entry(m).or_default() += 1;
         }
     }
-    for &(c, id, cat) in &owners {
+    let colored = crate::par_map(owners.len(), |i| {
+        let (c, id, cat) = owners[i];
         if !crate::rvt_sheet::SYSTEM_COLORED.contains(&cat) {
-            continue;
+            return None;
         }
-        if let (Some(col), Some(mi)) = (sheets.system_color(id), s.components.get(c).and_then(|c| c.mesh).filter(|m| users.get(m) == Some(&1))) {
-            // grey surface (Revit's default material), the system's colour on its edges; a
-            // smooth pipe gets edges along it so that its colour shows like Revit's outline
-            if let Some(m) = s.meshes.get_mut(mi) {
-                m.color = Some([0.55, 0.56, 0.58, 1.0]);
-                if let Some(sh) = meshes.get(&id).filter(|sh| sh.runs.is_empty()) {
-                    m.mesh = sw_format::mesh::build_from_triangles(&sh.pos, &sh.tri, 12.0, true);
-                }
-            }
-            s.edge_colors.insert(mi, col);
+        let mi = s.components.get(c).and_then(|c| c.mesh).filter(|m| users.get(m) == Some(&1))?;
+        let col = sheets.system_color(id)?;
+        // a smooth pipe (in one part) gets edges along it so that its colour shows like Revit's outline
+        let one = [i.checked_sub(1), Some(i + 1)].iter().flatten().all(|&j| owners.get(j).is_none_or(|o| o.1 != id));
+        let mesh = meshes.get(&id).filter(|sh| one && sh.runs.is_empty()).map(|sh| sw_format::mesh::build_from_triangles(&sh.pos, &sh.tri, 12.0, true));
+        Some((mi, col, mesh))
+    });
+    for (mi, col, mesh) in colored.into_iter().flatten() {
+        if let (Some(m), Some(mesh)) = (s.meshes.get_mut(mi), mesh) {
+            m.mesh = mesh;
         }
+        s.edge_colors.insert(mi, col);
     }
     // what each view does not show: its switched-off categories and hidden elements
-    let report = stage(STAGES[6], STAGES[7], "Visibilité des vues…");
-    let views = s.view_frames.len().max(1);
-    for (i, f) in s.view_frames.iter_mut().enumerate() {
-        report(i as f32 / views as f32);
-        f.hide = owners.iter().filter(|&&(_, id, cat)| sheets.view_hides(f.id, id, cat)).map(|&(c, _, _)| c).collect();
+    stage(STAGES[6], STAGES[7], "Visibilité des vues…")(0.0);
+    let hidden = crate::par_map(s.view_frames.len(), |i| {
+        let id = s.view_frames[i].id;
+        // (an element's parts follow each other: one answer for them)
+        let (out, shown): (Vec<_>, Vec<_>) = owners.chunk_by(|a, b| (a.1, a.2) == (b.1, b.2)).partition(|g| sheets.view_hides(id, g[0].1, g[0].2));
+        // (and the insulation of what it hides)
+        let round: crate::det::HashSet<i64> = out.iter().filter_map(|g| sheets.insulation_of(g[0].1)).map(|i| i.2).collect();
+        out.into_iter().chain(shown.into_iter().filter(|g| round.contains(&g[0].1))).flatten().map(|g| g.0).collect()
+    });
+    for (f, hide) in s.view_frames.iter_mut().zip(hidden) {
+        f.hide = hide;
     }
     // plans, sections and elevations: drawn as Revit shows them (the model elements they see,
     // their annotations and datums)
     let flat: crate::det::HashSet<i64> = s.browser.iter().filter(|r| matches!(r.kind, sw_format::BrowserKind::Plan | sw_format::BrowserKind::CeilingPlan | sw_format::BrowserKind::Section | sw_format::BrowserKind::Elevation | sw_format::BrowserKind::Detail)).map(|r| r.id).collect();
     let views: Vec<i64> = s.view_frames.iter().map(|f| f.id).filter(|id| flat.contains(id)).collect();
-    let tv = std::time::Instant::now();
-    s.sheets.extend(sheets.drawings_with(&views, &edges));
-    if times {
-        eprintln!("  {} model views drawn: {:.1}s", views.len(), tv.elapsed().as_secs_f64());
+    // schedules: their rows computed as Revit does when it opens them
+    let schedules = s.browser.iter().filter(|r| r.kind == sw_format::BrowserKind::Schedule && sheets.has_schedule(r.id)).map(|r| r.id);
+    let views: Vec<i64> = views.into_iter().chain(schedules).collect();
+    // (once opened only: all at once they take gigabytes)
+    if !views.is_empty() {
+        edges.forget();
+        let edges = std::sync::Mutex::new(edges);
+        let draw = move |id| {
+            if sheets.has_schedule(id) {
+                return sheets.schedule(id);
+            }
+            let mut edges = edges.lock().unwrap_or_else(|e| e.into_inner());
+            let sheet = sheets.drawings_with(&[id], &edges).pop();
+            edges.forget();
+            sheet
+        };
+        s.on_demand = Some(sw_format::OnDemand { ids: views, draw: Arc::new(draw) });
     }
     if n > 0 {
         props.push(("Éléments 3D".into(), format!("{n} dont {shaped} en forme reconstruite, {} en boîte englobante", n - shaped)));
@@ -532,13 +581,15 @@ const ZONES: f64 = 16.0;
 
 /// One group component per category with its elements (or zones) below; an element with a
 /// rebuilt shape in `shapes` (by id) gets it, the others their box. Returns the number of
-/// elements and how many have their shape. `owners` gets (component, element id, category) of each
+/// elements and how many have their shape. `paint` gives the material colour of a shape's
+/// triangle (None: its category's). `owners` gets (component, element id, category) of each
 /// element and zone (element id 0) component.
-fn build_boxes(s: &mut Scene, boxes: &[rvt_model::ElemBox], shapes: &crate::det::HashMap<i64, crate::rvt_shape::Mesh>, family: bool, owners: &mut Vec<(usize, i64, i64)>, progress: &dyn Fn(f32)) -> (usize, usize) {
+fn build_boxes(s: &mut Scene, boxes: &[rvt_model::ElemBox], shapes: &crate::det::HashMap<i64, Arc<crate::rvt_shape::Mesh>>, family: bool, paint: &(dyn Fn(&rvt_model::ElemBox, &crate::rvt_shape::Mesh, usize) -> Option<crate::rvt_shape::Paint> + Sync), owners: &mut Vec<(usize, i64, i64)>, progress: &dyn Fn(f32)) -> (usize, usize) {
     let t = std::time::Instant::now();
     type Cat<'a> = (Vec<&'a rvt_model::ElemBox>, [f32; 4]);
     let mut by: std::collections::BTreeMap<&'static str, Cat> = Default::default();
-    for b in boxes {
+    // (an empty mesh: an element with no solid)
+    for b in boxes.iter().filter(|b| shapes.get(&b.id).is_none_or(|m| !m.tri.is_empty())) {
         let Some((name, color)) = rvt_model::category_in(b.category, family) else { continue };
         by.entry(name).or_insert_with(|| (Vec::new(), color)).0.push(b);
     }
@@ -574,18 +625,21 @@ fn build_boxes(s: &mut Scene, boxes: &[rvt_model::ElemBox], shapes: &crate::det:
             let mesh = sw_format::mesh::build_from_triangles(&pos, &tri, 30.0, true);
             s.meshes.push(sw_format::SceneMesh { name: name.to_string(), mesh, source: sw_format::MeshSource::Embedded, color: Some(color) });
             let mi = s.meshes.len() - 1;
-            for (k, b) in list.iter().enumerate() {
-                if k % 4096 == 4095 {
-                    progress((done - list.len() + k) as f32 / n as f32);
-                }
-                if let Some(m) = shapes.get(&b.id).filter(|m| !m.tri.is_empty()) {
-                    // its own mesh, already in place; one part per material colour
+            // the elements' own meshes, already in place; one part per material colour
+            let built = crate::par_map(list.len(), |k| {
+                let m = shapes.get(&list[k].id).filter(|m| !m.tri.is_empty())?;
+                Some(m.by_paint(|t| paint(list[k], m, t)).into_iter().map(|(mat, tri)| (mat, sw_format::mesh::build_from_triangles(&m.pos, &tri, 30.0, true))).collect::<Vec<_>>())
+            });
+            for (k, (b, built)) in list.iter().zip(built).enumerate() {
+                if let Some(parts) = built {
                     let id4 = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
                     let mut main = None;
-                    for (mat, tri) in m.by_color() {
-                        let col = mat.map_or(color, |c| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 1.0]);
-                        let mesh = sw_format::mesh::build_from_triangles(&m.pos, &tri, 30.0, true);
+                    for (mat, mesh) in parts {
+                        let col = mat.map_or(color, |(c, o)| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, o as f32 / 100.0]);
                         s.meshes.push(sw_format::SceneMesh { name: name.to_string(), mesh, source: sw_format::MeshSource::Embedded, color: Some(col) });
+                        if shapes.get(&b.id).is_some_and(|m| m.clear.iter().any(|r| paint(b, m, r.0 as usize) == mat)) {
+                            s.see_through.insert(s.meshes.len() - 1);
+                        }
                         let (level, parent, label) = match main {
                             None => (2, Some(group), format!("{name} {}", k + 1)),
                             Some(p) => (3, Some(p), format!("{name} {} ({})", k + 1, s.meshes.len())),

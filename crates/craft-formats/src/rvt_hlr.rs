@@ -38,19 +38,31 @@ impl Hlr {
 
     /// Draws a triangle of `owner` (view coordinates).
     pub(crate) fn tri_of(&mut self, a: V3, b: V3, c: V3, owner: u32) {
+        let (mut z, mut own) = (std::mem::take(&mut self.z), std::mem::take(&mut self.own));
+        let drawn = self.pixels(a, b, c, |i, d| {
+            if d > z[i] {
+                z[i] = d;
+                own[i] = owner;
+            }
+        });
+        (self.z, self.own) = (z, own);
+        self.faces += usize::from(drawn);
+    }
+
+    /// The pixels a triangle covers and its depth at each; false when it is seen edge-on.
+    fn pixels(&self, a: V3, b: V3, c: V3, mut f: impl FnMut(usize, f32)) -> bool {
         let s = |p: V3| [(p[0] - self.x0) / self.px, (p[1] - self.y0) / self.px, p[2]];
         let (a, b, c) = (s(a), s(b), s(c));
         let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
         if area.abs() < 1e-9 || !area.is_finite() {
-            return; // seen edge-on
+            return false;
         }
-        self.faces += 1;
         let xmin = a[0].min(b[0]).min(c[0]).floor().max(0.0) as usize;
         let ymin = a[1].min(b[1]).min(c[1]).floor().max(0.0) as usize;
         let xmax = (a[0].max(b[0]).max(c[0]).ceil() as isize).min(self.w as isize - 1);
         let ymax = (a[1].max(b[1]).max(c[1]).ceil() as isize).min(self.h as isize - 1);
         if xmax < 0 || ymax < 0 {
-            return;
+            return true;
         }
         let inv = 1.0 / area;
         for y in ymin..=ymax as usize {
@@ -63,14 +75,10 @@ impl Hlr {
                 if w0 < -1e-9 || w1 < -1e-9 || w2 < -1e-9 {
                     continue;
                 }
-                let d = (w0 * a[2] + w1 * b[2] + w2 * c[2]) as f32;
-                let i = y * self.w + x;
-                if d > self.z[i] {
-                    self.z[i] = d;
-                    self.own[i] = owner;
-                }
+                f(y * self.w + x, (w0 * a[2] + w1 * b[2] + w2 * c[2]) as f32);
             }
         }
+        true
     }
 
     /// Nearest face depth around a point: the farthest of the 3×3 pixels about it, so that
@@ -99,6 +107,11 @@ impl Hlr {
             return u32::MAX;
         }
         self.own[y as usize * self.w + x as usize]
+    }
+
+    /// Whose face hides point `p` (debugging).
+    pub(crate) fn hider(&self, p: V3, tol: f64) -> Option<u32> {
+        ((p[2] as f32) < self.depth_at(p[0], p[1]) - tol as f32).then(|| self.owner_at(p[0], p[1]))
     }
 
     /// The parts of segment a-b of `me` that no face hides, and those that faces of others
@@ -197,9 +210,101 @@ pub(crate) fn clip_poly(poly: &[V3], f: impl Fn(V3) -> f64) -> Vec<V3> {
     out
 }
 
+/// The faces seen in the rectangle `r` of the view plane, in the order to paint them: each after
+/// those it hides, so that painted whole one over the other they show what the view shows.
+/// (faces running through each other can hide each other: the farther one goes first)
+pub(crate) fn painted(tris: &[[V3; 3]], r: [f64; 4], max_px: usize) -> Vec<usize> {
+    let Some(mut h) = Hlr::new(r, max_px) else { return Vec::new() };
+    for (i, t) in tris.iter().enumerate() {
+        h.tri_of(t[0], t[1], t[2], i as u32);
+    }
+    let mut won = vec![false; tris.len()];
+    for &o in h.own.iter().filter(|o| **o != u32::MAX) {
+        won[o as usize] = true;
+    }
+    // (one too thin for any pixel's middle: seen when its own middle is)
+    let mid = |t: &[V3; 3]| -> V3 { std::array::from_fn(|k| (t[0][k] + t[1][k] + t[2][k]) / 3.0) };
+    let tol = 0.02 + h.px * 0.25;
+    // (nor one under half a pixel in all, which nobody sees and which doubles a dense view)
+    let least = h.px * h.px;
+    let flat = |t: &[V3; 3]| ((t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) - (t[1][1] - t[0][1]) * (t[2][0] - t[0][0])).abs() < least;
+    let mut seen: Vec<usize> = (0..tris.len())
+        .filter(|&i| won[i] || {
+            let c = mid(&tris[i]);
+            !flat(&tris[i]) && c[0] > r[0] && c[1] > r[1] && c[0] < r[2] && c[1] < r[3] && h.hider(c, tol).is_none()
+        })
+        .collect();
+    seen.sort_by(|&a, &b| mid(&tris[a])[2].total_cmp(&mid(&tris[b])[2]));
+    let mut rank = vec![u32::MAX; tris.len()];
+    for (k, &i) in seen.iter().enumerate() {
+        rank[i] = k as u32;
+    }
+    // (rank painted first, rank painted over it)
+    let mut over: Vec<(u32, u32)> = Vec::new();
+    for (k, &i) in seen.iter().enumerate() {
+        let (t, first) = (&tris[i], over.len());
+        h.pixels(t[0], t[1], t[2], |p, _| {
+            let o = h.own[p];
+            if o != u32::MAX && o as usize != i && over.last() != Some(&(k as u32, rank[o as usize])) {
+                over.push((k as u32, rank[o as usize]));
+            }
+        });
+        over[first..].sort_unstable();
+        let mut n = first;
+        for j in first..over.len() {
+            if n == first || over[n - 1] != over[j] {
+                over[n] = over[j];
+                n += 1;
+            }
+        }
+        over.truncate(n);
+    }
+    let mut waits = vec![0u32; seen.len()];
+    for e in &over {
+        waits[e.1 as usize] += 1;
+    }
+    let mut done = vec![false; seen.len()];
+    let mut ready: std::collections::BinaryHeap<std::cmp::Reverse<u32>> = (0..seen.len() as u32).filter(|k| waits[*k as usize] == 0).map(std::cmp::Reverse).collect();
+    let (mut out, mut next) = (Vec::with_capacity(seen.len()), 0);
+    while out.len() < seen.len() {
+        let k = match ready.pop() {
+            Some(k) => k.0 as usize,
+            None => {
+                while done[next] {
+                    next += 1;
+                }
+                next
+            }
+        };
+        if std::mem::replace(&mut done[k], true) {
+            continue;
+        }
+        out.push(seen[k]);
+        let from = over.partition_point(|e| (e.0 as usize) < k);
+        for e in over[from..].iter().take_while(|e| e.0 as usize == k) {
+            let w = &mut waits[e.1 as usize];
+            *w -= 1;
+            if *w == 0 && !done[e.1 as usize] {
+                ready.push(std::cmp::Reverse(e.1));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn faces_painted_back_to_front() {
+        // a long face sloping down away from a near one, whose middle is nearer than the
+        // small face lying on its far end; one under it, unseen
+        let slope = [[0.0, 0.0, 0.0], [20.0, 0.0, 20.0], [0.0, 9.0, 0.0]];
+        let small = [[1.0, 1.0, 3.0], [3.0, 1.0, 3.5], [1.0, 3.0, 3.0]];
+        let under = [[1.0, 1.0, -3.0], [2.0, 1.0, -3.0], [1.0, 2.0, -3.0]];
+        assert_eq!(painted(&[small, slope, under], [0.0, 0.0, 20.0, 10.0], 200), vec![1, 0]);
+    }
 
     #[test]
     fn square_hides_line_behind() {

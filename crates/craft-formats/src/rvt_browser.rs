@@ -32,15 +32,28 @@ pub(crate) struct Ty {
 pub(crate) struct Class {
     pub(crate) name: String,
     pub(crate) parent: u16,
-    pub(crate) fields: Vec<(String, Ty)>,
+    pub(crate) fields: Vec<(&'static str, Ty)>,
+}
+
+/// A field's name, kept once for good: the decoded objects (millions of fields) only point to
+/// it. As many as there are distinct names in the class tables read (some thousands).
+fn interned(name: &str) -> &'static str {
+    static NAMES: std::sync::Mutex<std::collections::BTreeSet<&'static str>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(n) = names.get(name) {
+        return n;
+    }
+    let n: &'static str = Box::leak(name.into());
+    names.insert(n);
+    n
 }
 
 /// The class table of `/Formats/Latest`.
 pub struct Schema {
     pub(crate) classes: HashMap<u16, Class>,
     by_name: HashMap<String, u16>,
-    /// Flattened field list of each class, base class first.
-    pub(crate) chains: HashMap<u16, Vec<(String, Ty)>>,
+    /// Flattened field list of each class (by its tag), base class first.
+    chains: Vec<Option<Vec<(&'static str, Ty)>>>,
     pub(crate) id_tag: u16,
 }
 
@@ -80,7 +93,7 @@ impl Schema {
     }
 
     pub fn parse(d: &[u8]) -> Schema {
-        let mut s = Schema { classes: HashMap::new(), by_name: HashMap::new(), chains: HashMap::new(), id_tag: 20 };
+        let mut s = Schema { classes: HashMap::new(), by_name: HashMap::new(), chains: vec![None; 1 << 16], id_tag: 20 };
         for (t, i) in Self::tags(d) {
             if s.classes.contains_key(&t) {
                 continue;
@@ -109,9 +122,14 @@ impl Schema {
                 c = cl.parent;
             }
             let fields = chain.iter().rev().flat_map(|c| s.classes[c].fields.iter().cloned()).collect();
-            s.chains.insert(t, fields);
+            s.chains[t as usize] = Some(fields);
         }
         s
+    }
+
+    /// The fields of class `tag`, base class first.
+    pub(crate) fn chain(&self, tag: u16) -> Option<&[(&'static str, Ty)]> {
+        self.chains[tag as usize].as_deref()
     }
 
     fn tag(&self, name: &str) -> Option<u16> {
@@ -139,13 +157,13 @@ impl Schema {
     }
     /// Classes whose name contains `sub`: (tag, name, parent name, own field names).
     pub fn find(&self, sub: &str) -> Vec<(u16, String, String, Vec<String>)> {
-        let mut v: Vec<_> = self.classes.iter().filter(|(_, c)| c.name.contains(sub)).map(|(t, c)| (*t, c.name.clone(), self.name(c.parent).to_string(), c.fields.iter().map(|f| f.0.clone()).collect())).collect();
+        let mut v: Vec<_> = self.classes.iter().filter(|(_, c)| c.name.contains(sub)).map(|(t, c)| (*t, c.name.clone(), self.name(c.parent).to_string(), c.fields.iter().map(|f| f.0.to_string()).collect())).collect();
         v.sort();
         v
     }
     /// Full field chain of a class (base first) as `(name, "b0 b1 n tag-name")`, for probes.
     pub fn describe(&self, tag: u16) -> Vec<(String, String)> {
-        self.chains.get(&tag).map(|c| c.iter().map(|(n, t)| (n.clone(), format!("{:02x} {:02x} {} [{:02x}x{}] {}", t.b0, t.b1, t.n, t.e0, t.en, if t.tag != 0 { self.name(t.tag) } else { "" }))).collect()).unwrap_or_default()
+        self.chain(tag).map(|c| c.iter().map(|(n, t)| (n.to_string(), format!("{:02x} {:02x} {} [{:02x}x{}] {}", t.b0, t.b1, t.n, t.e0, t.en, if t.tag != 0 { self.name(t.tag) } else { "" }))).collect()).unwrap_or_default()
     }
     pub fn tag_of(&self, name: &str) -> Option<u16> {
         self.by_name.get(name).copied()
@@ -181,7 +199,7 @@ fn parse_def(d: &[u8], i: usize, depth: u32) -> Option<(Class, usize)> {
         if fl > 256 {
             return None;
         }
-        let fname = std::str::from_utf8(d.get(p + 4..p + 4 + fl)?).ok()?.to_string();
+        let fname = interned(std::str::from_utf8(d.get(p + 4..p + 4 + fl)?).ok()?);
         p += 4 + fl;
         let (ty, q) = parse_type(d, p, depth)?;
         p = q;
@@ -306,7 +324,7 @@ impl<'a, 's> Dec<'a, 's> {
             return None;
         }
         let s = self.s;
-        for (name, ty) in s.chains.get(&tag)? {
+        for (name, ty) in s.chain(tag)? {
             match self.val(*ty, p, out, name, depth) {
                 Some(q) => p = q,
                 None => {
@@ -333,7 +351,7 @@ impl<'a, 's> Dec<'a, 's> {
                         return Some(p + 4);
                     }
                     let t = u16_at(d, p + 4)?;
-                    if !self.s.chains.contains_key(&t) {
+                    if self.s.chain(t).is_none() {
                         return None;
                     }
                     if v == 0xffff_ffff || (v > 2 && v < 0x100_0000 && self.seen.insert(v)) {
@@ -516,13 +534,25 @@ impl<'s> Elem<'s> {
 /// Every element of a class in `want` in a partition: header `[id][u32][u32 size][u16 tag]`,
 /// body right after the tag; kept when its decoded `m_id` equals the header id.
 pub fn scan<'s>(s: &'s Schema, d: &[u8], w: usize, want: &[bool]) -> Vec<Elem<'s>> {
+    if d.len() < 16 + w {
+        return Vec::new();
+    }
+    // by stretches of the partition, on several threads
+    const STRETCH: usize = 1 << 20;
+    let (start, end) = (8 + w, d.len() - 6);
+    let found = crate::par_map((end - start).div_ceil(STRETCH), |i| {
+        let from = start + i * STRETCH;
+        scan_range(s, d, w, want, from..(from + STRETCH).min(end))
+    });
+    let mut seen = HashSet::new();
+    found.into_iter().flatten().filter(|e| seen.insert(e.id)).collect()
+}
+
+/// The elements whose tag is in `range`.
+fn scan_range<'s>(s: &'s Schema, d: &[u8], w: usize, want: &[bool], range: std::ops::Range<usize>) -> Vec<Elem<'s>> {
     let mut dec = Dec { s, d, w, pending: Vec::new(), seen: HashSet::new() };
     let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    if d.len() < 16 + w {
-        return out;
-    }
-    for at in (8 + w)..d.len() - 6 {
+    for at in range {
         let t = u16::from_le_bytes([d[at], d[at + 1]]);
         if !want[t as usize] {
             continue;
@@ -533,11 +563,11 @@ pub fn scan<'s>(s: &'s Schema, d: &[u8], w: usize, want: &[bool]) -> Vec<Elem<'s
         }
         let Some(eid) = dec.id(at - 8 - w) else { continue };
         let size = u32::from_le_bytes([d[at - 4], d[at - 3], d[at - 2], d[at - 1]]);
-        if !(17..0x40_0000).contains(&size) || eid <= 0 {
+        if !(17..0x1000_0000).contains(&size) || eid <= 0 {
             continue;
         }
         if let Some(e) = dec.obj(t, at + 2) {
-            if e.id == eid && seen.insert(eid) {
+            if e.id == eid {
                 out.push(e);
             }
         }
@@ -880,7 +910,7 @@ impl Model {
 
 /// Revit system families of view types (`m_systemFamilyIdx`): (kind, FR plural, FR singular,
 /// EN singular).
-fn family(idx: i64) -> Option<(K, &'static str, &'static str, &'static str)> {
+pub(crate) fn family(idx: i64) -> Option<(K, &'static str, &'static str, &'static str)> {
     Some(match idx {
         0x66 => (K::View3d, "Vues 3D", "Vue 3D", "3D View"),
         0x67 => (K::View3d, "Visites virtuelles", "Visite virtuelle", "Walkthrough"),
@@ -1072,7 +1102,7 @@ fn discipline(v: i64) -> Option<&'static str> {
 }
 
 /// Accent-free, case-free, digit-aware sort key ("Niveau 2" < "Niveau 10").
-fn sort_key(s: &str) -> Vec<(u8, u64, String)> {
+pub(crate) fn sort_key(s: &str) -> Vec<(u8, u64, String)> {
     let mut out = Vec::new();
     let mut num = String::new();
     let mut txt = String::new();

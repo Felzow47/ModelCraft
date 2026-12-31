@@ -1,26 +1,74 @@
-# Every push and pull request: tests on Linux and Windows. Then the full Windows build (every
-# format: OpenCascade, assimp, web-ifc cross-compiled with mingw), the installer and the portable
-# exe. On a push to main the release v<version> (version from Cargo.toml) is published with both:
-# a new version creates a new release; a version already released is left untouched, because stores
-# (Rustyard) record the hash of its files. Raise the version in Cargo.toml to release.
+# A push alone builds nothing. Two ways to publish a version, 0.5.0 for example:
+#   Actions > CI > Run workflow, with 0.5.0 as the version (left empty: builds without publishing)
+#   or git tag v0.5.0 && git push origin v0.5.0
+# That number goes into the program, whatever Cargo.toml says. The release page shows that version's
+# section of CHANGELOG.md. A version already released is never replaced, because stores (Rustyard)
+# record the hash of its files: the run stops at once.
+# The run: tests on Linux and Windows, then the full Windows build (every format: OpenCascade, assimp,
+# web-ifc cross-compiled with mingw), the installer and the portable exe.
 name: CI
 
 on:
   push:
-    branches: ["**"]
-    tags-ignore: ["**"]
-  pull_request:
+    tags: ['v[0-9]*']
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to publish, 0.5.0 for example (empty: build without publishing)'
+        required: false
+        default: ''
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: read
+
 jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # without it, a draft release is not visible
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+      publish: ${{ steps.read.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: read
+        name: Version to build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ASKED: ${{ github.event_name == 'push' && github.ref_name || inputs.version }}
+        run: |
+          version=${ASKED#v}
+          publish=true
+          if [ -z "$version" ]; then
+            version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+            publish=false
+          fi
+          if ! [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::'$version' is not a version: three numbers are needed, like 0.5.0"
+            exit 1
+          fi
+          if [ "$publish" = true ]; then
+            # (a draft was left by an interrupted upload and never published: the release job replaces it)
+            if [ "$(gh release view "v$version" --json isDraft --jq .isDraft 2>/dev/null)" = false ]; then
+              echo "::error::Version $version is already released, and a release is never replaced: choose a higher number"
+              exit 1
+            fi
+            bash .github/scripts/release-notes.sh "$version"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+
   test:
+    needs: version
     name: Tests (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -41,7 +89,7 @@ jobs:
 
   build:
     name: Windows build (all formats)
-    needs: test
+    needs: [version, test]
     # 24.04 = the toolchain of scripts/Dockerfile.cross (mingw GCC 13, CMake 3.x); ubuntu-latest moves to
     # 26.04, whose CMake 4 refuses OCCT 7.8's cmake_minimum_required(3.1)
     runs-on: ubuntu-24.04
@@ -60,9 +108,14 @@ jobs:
         with:
           path: deps
           key: deps-${{ hashFiles('scripts/build-deps.sh') }}
+      - name: Version number
+        shell: bash
+        run: sed -i "s/^version = \".*\"/version = \"${{ needs.version.outputs.version }}\"/" Cargo.toml
       - name: Build
         # (bash: the scripts are committed from Windows without the executable bit)
-        run: bash scripts/build-release.sh deps
+        # A build that is not published hides its commit: the app would take the release of the same
+        # version for a rebuild of itself and offer it as an update (update.rs).
+        run: ${{ needs.version.outputs.publish == 'true' && 'bash' || 'env -u GITHUB_SHA bash' }} scripts/build-release.sh deps
       - uses: actions/upload-artifact@v4
         with:
           name: exe
@@ -70,7 +123,7 @@ jobs:
 
   package:
     name: Installer and portable exe
-    needs: build
+    needs: [version, build]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -78,6 +131,9 @@ jobs:
         with:
           name: exe
           path: dist
+      - name: Version number
+        shell: bash
+        run: sed -i "s/^version = \".*\"/version = \"${{ needs.version.outputs.version }}\"/" Cargo.toml
       - name: Installer (Inno Setup)
         run: |
           python installer/gen_iss.py
@@ -85,8 +141,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Portable exe
         run: |
-          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-          Copy-Item dist\modelcraft.exe "dist\ModelCraft-$ver-portable.exe"
+          Copy-Item dist\modelcraft.exe "dist\ModelCraft-${{ needs.version.outputs.version }}-portable.exe"
       - uses: actions/upload-artifact@v4
         with:
           name: installer
@@ -96,8 +151,8 @@ jobs:
 
   release:
     name: GitHub release
-    needs: package
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [version, package]
+    if: needs.version.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -110,20 +165,20 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
-          ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          tag="v$ver"
-          draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null || true)
-          if [ "$draft" = false ]; then
-            echo "::notice::$tag is already released: left as is. Raise the version in Cargo.toml to publish a new release."
-            exit 0
-          elif [ "$draft" = true ]; then
+          tag="v$VERSION"
+          if [ "$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null)" = true ]; then
             gh release delete "$tag" --yes # left by an interrupted upload, never published
           fi
-          gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "ModelCraft $ver" \
-            --notes "ModelCraft $ver, build of ${GITHUB_SHA::7}.
-
-          - **ModelCraft-Setup-$ver.exe**: Windows installer (no administrator rights needed).
-          - **ModelCraft-$ver-portable.exe**: portable version, nothing to install, just run it.
-
-          Third-party licenses: [NOTICE.md](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/NOTICE.md)."
+          {
+            bash .github/scripts/release-notes.sh "$VERSION"
+            echo
+            echo "**Downloads:**"
+            echo
+            echo "- **ModelCraft-Setup-$VERSION.exe**: Windows installer (no administrator rights needed)."
+            echo "- **ModelCraft-$VERSION-portable.exe**: portable version, nothing to install, just run it."
+            echo
+            echo "Third-party licenses: [NOTICE.md](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/NOTICE.md)."
+          } > notes.md
+          gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "ModelCraft $VERSION" --notes-file notes.md

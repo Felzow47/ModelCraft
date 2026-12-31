@@ -23,11 +23,17 @@ fn main() {
     }
     // the sheets or views asked for (ids or parts of their names), else all
     let only: Vec<String> = a.iter().skip(2).cloned().collect();
-    for sh in &s.sheets {
-        let name = s.browser.iter().find(|r| r.id == sh.id).map(|r| r.label.clone()).unwrap_or_default();
-        if !only.is_empty() && !only.iter().any(|o| *o == sh.id.to_string() || name.contains(o.as_str())) {
-            continue;
-        }
+    let name_of = |id: i64| s.browser.iter().find(|r| r.id == id).map(|r| r.label.clone()).unwrap_or_default();
+    let asked = |id: i64| only.iter().any(|o| *o == id.to_string() || name_of(id).contains(o.as_str()));
+    // (the views drawn when opened: only those asked for, all are gigabytes)
+    let views = s.on_demand.iter().flat_map(|o| o.ids.iter().filter(|&&id| asked(id)).filter_map(|&id| {
+        let t = std::time::Instant::now();
+        let sh = (o.draw)(id).map(std::sync::Arc::new);
+        eprintln!("view {id} drawn in {:.2}s", t.elapsed().as_secs_f64());
+        sh
+    }));
+    for sh in s.sheets.iter().filter(|sh| only.is_empty() || asked(sh.id)).cloned().chain(views) {
+        let name = name_of(sh.id);
         eprintln!("{} {:?}: {} lines, {} fine, {} texts, {} images, {} views, {} strokes, {} fills, extent {:?} views {:?}", sh.id, name, sh.lines.len(), sh.fine.len(), sh.texts.len(), sh.images.len(), sh.views.len(), sh.strokes.len(), sh.fills.len(), sh.extent, sh.views.iter().map(|v| (v.view_id, v.name.as_str())).collect::<Vec<_>>());
         if std::env::var_os("SHEET_TEXTS").is_some() {
             for t in &sh.texts {

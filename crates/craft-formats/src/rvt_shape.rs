@@ -16,6 +16,7 @@
 //!
 //! Clean-room, from byte observations only (see docs/rvt-rea-notes.md).
 
+use crate::rvt_formula::{Expr, Table};
 use crate::rvt_browser::Schema;
 use crate::rvt_geom::{elements, Obj, Tree, G};
 use crate::det::HashMap;
@@ -51,6 +52,9 @@ fn v3(s: Option<&[f64]>) -> Option<V3> {
     (s.len() >= 3 && s[..3].iter().all(|x| x.is_finite())).then(|| [s[0], s[1], s[2]])
 }
 
+/// The built-in solid fill pattern.
+const SOLID_FILL: i64 = 3;
+
 /// A triangle mesh in metres.
 #[derive(Debug, Default, Clone)]
 pub struct Mesh {
@@ -58,16 +62,36 @@ pub struct Mesh {
     pub tri: Vec<[u32; 3]>,
     /// Material of its triangles from each start index on (empty: none known).
     pub runs: Vec<(u32, Mat)>,
+    /// Its triangles of a transparent material that has a surface pattern, from .. to: they hide
+    /// nothing (without a pattern Revit's hidden line views draw them opaque).
+    pub clear: Vec<(u32, u32)>,
     /// One of its materials has a surface pattern (drawn hatched in plan).
     pub patterned: bool,
     /// One of its materials has a cut pattern: its sections are hatched.
     pub cut_hatched: bool,
+    /// The colour its sections are filled with: one of its materials is cut in the solid pattern.
+    pub cut_fill: Option<[u8; 3]>,
     /// Family element visibility (`m_famElemVisibility`) of its triangles from each start
     /// index on (empty: shown everywhere).
     pub vis: Vec<(u32, i64)>,
     /// Subcategory of its triangles from each start index on (`rvt_annot::scoped` family
     /// subcategory, -1: its category's).
     pub cats: Vec<(u32, i64)>,
+    /// Its round faces: whole cylinders extruded from circles (once the materials are resolved,
+    /// those with a surface pattern).
+    pub(crate) tubes: Vec<Tube>,
+}
+
+/// A cylinder of a solid (feet).
+#[derive(Debug, Clone)]
+pub(crate) struct Tube {
+    /// Its axis, end to end.
+    pub ends: [V3; 2],
+    /// From the axis to where its two halves meet: its radius is this one's length.
+    pub seam: V3,
+    mat: Mat,
+    /// The surface pattern of its material, and its colour.
+    pub pattern: Option<(i64, [u8; 3])>,
 }
 
 /// A family's geometry fitted to one of its types (or to an instance with its own sizes): the
@@ -106,6 +130,11 @@ impl Stretch {
             let r = self.apply([q[0] as f64 / FEET, q[1] as f64 / FEET, q[2] as f64 / FEET]);
             *q = [(r[0] * FEET) as f32, (r[1] * FEET) as f32, (r[2] * FEET) as f32];
         }
+        for t in m.tubes.iter_mut() {
+            let a = self.apply(t.ends[0]);
+            t.seam = sub(self.apply(add(t.ends[0], t.seam)), a);
+            t.ends = [a, self.apply(t.ends[1])];
+        }
         m
     }
 
@@ -122,19 +151,43 @@ impl Stretch {
         Some(Stretch(axes))
     }
 
+    /// This one, through `own` planes (axis, document, type) first: its own that do not cross
+    /// them stay. As it is along an axis where they disagree.
+    fn with<'a>(&self, own: impl Iterator<Item = &'a (usize, f64, f64)>) -> Stretch {
+        let mut ks: [Vec<(f64, f64)>; 3] = Default::default();
+        for &(a, x, y) in own {
+            ks[a].push((x, y));
+        }
+        let crosses = |p: &(f64, f64), q: &(f64, f64)| (p.0 < q.0 + 1e-6 && p.1 > q.1 + 1e-6) || (q.0 < p.0 + 1e-6 && q.1 > p.1 + 1e-6);
+        Stretch(std::array::from_fn(|a| {
+            let k = &mut ks[a];
+            if k.is_empty() || k.iter().any(|p| k.iter().any(|q| crosses(p, q))) {
+                return self.0[a].clone();
+            }
+            let n = k.len();
+            for p in &self.0[a] {
+                if k[..n].iter().all(|q| (p.0 - q.0).abs() > 1e-6 && !crosses(p, q)) {
+                    k.push(*p);
+                }
+            }
+            k.sort_by(|a, b| a.0.total_cmp(&b.0));
+            k.dedup_by(|b, a| (b.0 - a.0).abs() < 1e-6);
+            k.clone()
+        }))
+    }
+
     /// Total distance the planes move (feet).
     fn amount(&self) -> f64 {
         self.0.iter().flatten().map(|(d, n)| (d - n).abs()).sum()
     }
 }
 
-/// The mirror a family instance's flips (hand, facing) put on its family's x and y: one flip
-/// mirrors that axis; both are a half turn, already in the instance's stored placement.
+/// The mirror a family instance's flips (hand, facing) put on its family's x and y. One flip
+/// mirrors y, whichever it is (the type of its own that the instance then has shows it: its
+/// reference faces are the family's with y reversed): a hand flip is that mirror and a half
+/// turn, which the instance's stored placement holds, as it holds that of both flips.
 pub(crate) fn flip_signs(hand: bool, facing: bool) -> (f64, f64) {
-    if hand && facing {
-        return (1.0, 1.0);
-    }
-    (if hand { -1.0 } else { 1.0 }, if facing { -1.0 } else { 1.0 })
+    (1.0, if hand != facing { -1.0 } else { 1.0 })
 }
 
 /// Origin and normal of a `Plane` surface.
@@ -150,11 +203,29 @@ pub enum Mat {
     None,
     Elem(i64),
     Param(i64),
-    Color([u8; 3]),
+    Color(Paint),
 }
+
+/// A material's colour and opacity (%).
+pub type Paint = ([u8; 3], u8);
 
 /// The "Material" parameter of family solids.
 const MATERIAL_PARAM: i64 = -1002107;
+
+/// `BuiltInParameter`s of a connector: its width, its height, its radius.
+const CONNECTOR_WIDTH: i64 = -1133403;
+const CONNECTOR_HEIGHT: i64 = -1133404;
+const CONNECTOR_RADIUS: i64 = -1133401;
+
+/// `BuiltInParameter` of a takeoff: how far it goes past its connector to the main.
+const TAKEOFF_PROJECTION: i64 = -1114214;
+
+/// `BuiltInParameter` of a sweep of straight pieces: the most each turns.
+const SEGMENT_ANGLE: i64 = -1001819;
+
+/// The classes of insulation and linings, and of their types.
+const INSULATION: [&str; 2] = ["RbsInsulation", "RbsDuctLining"];
+const INSULATION_TYPES: [&str; 3] = ["RbsDuctInsulationType", "RbsPipeInsulationType", "RbsDuctLiningType"];
 
 /// A solid's material: its family parameter, else its own value.
 fn mat_of(tr: &Tree, s: &Schema) -> Mat {
@@ -169,24 +240,52 @@ fn mat_of(tr: &Tree, s: &Schema) -> Mat {
     own.filter(|v| *v > 0).map_or(Mat::None, Mat::Elem)
 }
 
+/// The opacity (%) of a material by its transparency (0 to 1).
+pub(crate) fn opacity(transparency: f64) -> u8 {
+    ((1.0 - transparency) * 100.0).round() as u8
+}
+
 /// Element-id values of the family parameters an element holds (`FamilyParams.m_params`).
 fn family_elem_values(tr: &Tree, s: &Schema) -> HashMap<i64, i64> {
     tr.objs.iter().filter(|o| s.name(o.tag) == "FamilyParams").flat_map(|o| o.list("m_params").iter()).filter_map(|p| Some((p.int("m_paramId")?, p.int("m_elemId").filter(|v| *v > 0)?))).collect()
 }
 
 impl Mesh {
-    /// Its triangles grouped by resolved colour (None: no material colour), in order.
-    pub fn by_color(&self) -> Vec<(Option<[u8; 3]>, Vec<[u32; 3]>)> {
-        let mut out: Vec<(Option<[u8; 3]>, Vec<[u32; 3]>)> = Vec::new();
-        let mut r = 0;
-        for (k, t) in self.tri.iter().enumerate() {
-            while r + 1 < self.runs.len() && self.runs[r + 1].0 as usize <= k {
-                r += 1;
+    /// The parts of it in the voids `vs` taken away.
+    fn cut<'a>(&mut self, vs: impl Iterator<Item = &'a Mesh>) {
+        let mut any = false;
+        for v in vs {
+            let (Some(a), Some(b)) = (self.bbox(), v.bbox()) else { continue };
+            if (0..3).any(|k| a.1[k] < b.0[k] || b.1[k] < a.0[k]) {
+                continue;
             }
-            let c = match self.runs.get(r) {
-                Some(&(start, Mat::Color(c))) if start as usize <= k => Some(c),
-                _ => None,
-            };
+            let Some((pos, tri)) = crate::rvt_csg::subtract((&self.pos, &self.tri), (&v.pos, &v.tri)) else { continue };
+            let runs = self.runs.first().map(|r| vec![(0, r.1)]).unwrap_or_default();
+            let vis = self.vis.first().map(|r| vec![(0, r.1)]).unwrap_or_default();
+            let cats = self.cats.first().map(|r| vec![(0, r.1)]).unwrap_or_default();
+            // shortcut: no pattern on a round face a void cuts, until a printed one shows how
+            *self = Mesh { pos, tri, runs, patterned: self.patterned, cut_hatched: self.cut_hatched, cut_fill: self.cut_fill, vis, cats, tubes: Vec::new(), clear: Vec::new() };
+            any = true;
+        }
+        if any {
+            crate::rvt_csg::join(&self.pos, &mut self.tri);
+        }
+    }
+
+    /// The resolved colour of triangle `k`'s material.
+    pub fn color_of(&self, k: usize) -> Option<Paint> {
+        let i = self.runs.partition_point(|r| r.0 as usize <= k);
+        match self.runs.get(i.checked_sub(1)?)?.1 {
+            Mat::Color(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Its triangles grouped by what `paint` gives each one, in order.
+    pub fn by_paint(&self, paint: impl Fn(usize) -> Option<Paint>) -> Vec<(Option<Paint>, Vec<[u32; 3]>)> {
+        let mut out: Vec<(Option<Paint>, Vec<[u32; 3]>)> = Vec::new();
+        for (k, t) in self.tri.iter().enumerate() {
+            let c = paint(k);
             match out.iter_mut().find(|g| g.0 == c) {
                 Some(g) => g.1.push(*t),
                 None => out.push((c, vec![*t])),
@@ -297,7 +396,7 @@ pub(crate) fn curve_points_within(c: &Obj, s: &Schema, tol: f64) -> Vec<V3> {
 }
 
 /// Points along a Hermite spline (`m_NodeArray`: parameter, point and tangent of each node).
-fn hermite_points(c: &Obj) -> Vec<V3> {
+pub(crate) fn hermite_points(c: &Obj) -> Vec<V3> {
     let nodes: Vec<(f64, V3, V3)> = c
         .list("m_NodeArray")
         .iter()
@@ -1181,6 +1280,50 @@ fn corners(l: &[V3]) -> Vec<V3> {
         .collect()
 }
 
+/// Whether family document `f` and those nested in it have no solid. `empty`: of one document
+/// alone.
+fn no_solid(f: i64, depth: u32, empty: &dyn Fn(i64) -> bool, nested: &HashMap<i64, Vec<(i64, i64, i64, Trf)>>) -> bool {
+    depth < 5 && empty(f) && nested.get(&f).map_or(&[][..], |v| v).iter().all(|n| no_solid(n.2, depth + 1, empty, nested))
+}
+
+/// The sides between a convex polygon and a round loop (both turning the same way seen along
+/// `f`): each corner holds the part of the round whose tangents it touches, each side of the
+/// polygon one point of the round, so that they are smooth. As many points for both.
+fn cone(poly: &[V3], round: &[V3], f: &Frame) -> Option<(Vec<V3>, Vec<V3>)> {
+    let (p, q): (Vec<[f64; 2]>, Vec<[f64; 2]>) = (poly.iter().map(|&p| f.uv(p)).collect(), round.iter().map(|&p| f.uv(p)).collect());
+    let convex = |l: &[[f64; 2]]| {
+        let n = l.len();
+        (0..n).all(|i| {
+            let (a, b, c) = (l[i], l[(i + 1) % n], l[(i + 2) % n]);
+            (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]) > -1e-9
+        })
+    };
+    if !convex(&p) || !convex(&q) {
+        return None;
+    }
+    let n = q.len();
+    // the corner that touches the tangent at each point of the round (the first of a side along it)
+    let touch = |i: usize| {
+        let (a, b) = (q[(i + n - 1) % n], q[(i + 1) % n]);
+        let out = |c: &[f64; 2]| (b[1] - a[1]) * c[0] - (b[0] - a[0]) * c[1];
+        let k = (0..p.len()).max_by(|&x, &y| out(&p[x]).total_cmp(&out(&p[y])))?;
+        let before = (k + p.len() - 1) % p.len();
+        Some(if out(&p[k]) - out(&p[before]) < 1e-9 { before } else { k })
+    };
+    let (mut c, mut r) = (Vec::new(), Vec::new());
+    for i in 0..n {
+        let (mut k, to) = (touch(i)?, touch((i + 1) % n)?);
+        c.push(poly[k]);
+        r.push(round[i]);
+        while k != to {
+            k = (k + 1) % p.len();
+            c.push(poly[k]);
+            r.push(round[i]);
+        }
+    }
+    (c.len() == n + p.len()).then_some((c, r))
+}
+
 fn blend(a: &SketchData, b: &SketchData, first: f64, second: f64) -> Option<Mesh> {
     let (la, _) = loops_from(&a.curves);
     let (lb, _) = loops_from(&b.curves);
@@ -1201,6 +1344,23 @@ fn blend(a: &SketchData, b: &SketchData, first: f64, second: f64) -> Option<Mesh
     };
     // two polygons of as many corners: corner to corner (flat sides), else both resampled
     let (ca, cb) = (corners(&ccw(&la[0])), corners(&ccw(&lb[0])));
+    // a polygon and a round
+    let few = |c: &[V3]| (3..=8).contains(&c.len());
+    if few(&ca) != few(&cb) && ca.len().max(cb.len()) > 12 {
+        let up = |l: &[V3], d: f64| l.iter().map(|&p| add(p, mul(f.n, d))).collect::<Vec<V3>>();
+        let (pa, pb) = (up(&ca, first), up(&cb, second));
+        let pairs = if few(&ca) { cone(&pa, &pb, &f) } else { cone(&pb, &pa, &f).map(|(c, q)| (q, c)) };
+        if let Some((ra, rb)) = pairs {
+            let cap = |l: &[V3]| {
+                let uv: Vec<[f64; 2]> = l.iter().map(|&p| f.uv(p)).collect();
+                let w = dot(sub(l[0], f.o), f.n);
+                let (cp, ct) = cap2d(&[uv]);
+                (cp.iter().map(|c| f.at(c[0], c[1], w)).collect::<Vec<V3>>(), ct)
+            };
+            let caps = [Some(cap(&pa)), Some(cap(&pb))];
+            return assemble(&[vec![ra], vec![rb]], false, caps);
+        }
+    }
     let (ra, rb0) = if ca.len() == cb.len() && (3..=96).contains(&ca.len()) {
         (ca, cb)
     } else {
@@ -1474,6 +1634,74 @@ fn family_shown(tr: &Tree, s: &Schema) -> Option<(bool, i64)> {
     Some((!hidden, param))
 }
 
+/// The parameters of a nested family type or instance that its host family's drive: (host, its
+/// own).
+fn driven_of(tr: &Tree, s: &Schema) -> Vec<(i64, i64)> {
+    tr.objs
+        .iter()
+        .filter(|o| s.name(o.tag) == "FamilyParametrizedElemParamsCell")
+        .flat_map(|o| o.list("m_paramDrivenData").iter())
+        .filter_map(|d| Some((d.int("m_famParamId")?, d.int("m_elemPropId")?)))
+        .collect()
+}
+
+/// The elements of an `ElementIdIndexPairSet` that `o` points to.
+fn pair_ids(tr: &Tree, o: &Obj, field: &str) -> Vec<i64> {
+    let set = o.ptr(field).and_then(|i| tr.objs.get(i));
+    set.map_or(&[][..], |x| x.list("m_data")).iter().filter_map(|d| d.int("m_elementId")).collect()
+}
+
+/// Where a family type puts the reference planes of its document: by plane, its axis, its
+/// position in the document and in the type (feet).
+type Moves = HashMap<i64, (usize, f64, f64)>;
+
+/// A family's solids at a type's sizes: the stretch of all its planes, and where one map cannot
+/// hold (planes that cross in the type, or part from one place) those planes, each sketch then
+/// following the ones it is aligned to.
+#[derive(Default)]
+struct Fitted {
+    all: Option<Stretch>,
+    split: Option<Moves>,
+}
+
+/// An elbow's arc at the angle of a type: what follows it (a leg, a flange) goes with its end.
+struct Turn {
+    /// Its end: the point, the direction it leaves by, the way out of the arc; in the document,
+    /// in the type.
+    doc: [V3; 3],
+    new: [V3; 3],
+    /// Along that direction, from the end: the document's position, the type's.
+    along: Vec<(f64, f64)>,
+}
+
+impl Turn {
+    /// How far past the arc's end `p` is, on the line it leaves by.
+    fn past(&self, p: V3) -> Option<f64> {
+        let d = sub(p, self.doc[0]);
+        let s = dot(d, self.doc[1]);
+        let off = sub(d, mul(self.doc[1], s));
+        (s > -1e-6 && dot(off, off) < 1e-12).then_some(s)
+    }
+
+    /// A line past the end, where the type has it.
+    fn line(&self, a: V3, b: V3) -> Option<Vec<V3>> {
+        let k = Stretch([self.along.clone(), Vec::new(), Vec::new()]);
+        let at = |p: V3| Some(add(self.new[0], mul(self.new[1], k.map(0, self.past(p)?))));
+        Some(vec![at(a)?, at(b)?])
+    }
+}
+
+/// A dimension between reference planes of a family document.
+struct PlaneDim {
+    planes: Vec<i64>,
+    /// The parameter that labels it.
+    label: Option<i64>,
+    /// Its spaces kept equal.
+    equal: bool,
+    /// Its length locked.
+    locked: bool,
+}
+
 struct Form {
     id: i64,
     fam: i64,
@@ -1485,8 +1713,32 @@ struct Form {
     vis: i64,
     sketch: i64,
     loops: Vec<Vec<V3>>,
+    /// Those of its loops that are circles: centre, normal, from the centre to the first arc's
+    /// start.
+    circles: Vec<(V3, V3, V3)>,
     start: f64,
     end: f64,
+}
+
+/// The circles among an extrusion's loops (each two arcs): centre, normal, first arc's start.
+fn circles_of(tr: &Tree, s: &Schema) -> Vec<(V3, V3, V3)> {
+    let mut out = Vec::new();
+    for l in tr.objs.iter().filter(|o| s.name(o.tag) == "CurveLoop") {
+        let arcs: Vec<Exact> = l.ptrs("m_curves").iter().filter_map(|&i| Exact::of(tr.objs.get(i)?, s)).collect();
+        let Some(&Exact::Arc { c, x, y, r, t0, .. }) = arcs.first() else { continue };
+        let mut whole = 0.0;
+        let same = arcs.iter().all(|a| match a {
+            Exact::Arc { c: c2, r: r2, t0, t1, .. } => {
+                whole += (t1 - t0).abs();
+                (r2 - r).abs() < 1e-9 && dot(sub(*c2, c), sub(*c2, c)) < 1e-12
+            }
+            _ => false,
+        });
+        if same && (whole - std::f64::consts::TAU).abs() < 1e-6 {
+            out.push((c, cross(x, y), mul(add(mul(x, t0.cos()), mul(y, t0.sin())), r)));
+        }
+    }
+    out
 }
 
 /// The other family solids: their sketches are read from the sketch elements (`m_userId`).
@@ -1558,15 +1810,19 @@ impl Exact {
     /// The curve moved by `st`: a line by its ends, an arc by its centre and ends (it keeps
     /// its plane and angle, its radius from the centre to its ends); as points, fine.
     /// `angle`: an arc's angle for its own (one an angle parameter drives), if it changes:
-    /// it then keeps its start, its radius from the centre to it.
-    fn stretched(&self, st: &Stretch, angle: &dyn Fn(f64) -> Option<f64>) -> Vec<V3> {
+    /// it then keeps its start, its radius from the centre to it, unless `radius` gives it (of
+    /// an arc's centre and radius).
+    fn stretched(&self, st: &Stretch, angle: &dyn Fn(f64) -> Option<f64>, radius: &dyn Fn(V3, f64) -> Option<f64>) -> Vec<V3> {
         match *self {
             Exact::Line(a, b) => vec![st.apply(a), st.apply(b)],
             Exact::Arc { c, x, y, r, t0, t1 } => {
                 let at = |t: f64| add(c, add(mul(x, r * t.cos()), mul(y, r * t.sin())));
-                let (c2, a2, b2) = (st.apply(c), st.apply(at(t0)), st.apply(at(t1)));
+                let (c2, mut a2, b2) = (st.apply(c), st.apply(at(t0)), st.apply(at(t1)));
                 let len = |v: V3| dot(v, v).sqrt();
                 let turned = angle((t1 - t0).abs()).filter(|a| *a > 1e-6 && *a <= std::f64::consts::TAU + 1e-9);
+                if let (Some(_), Some(r2)) = (turned, radius(c, r)) {
+                    a2 = add(c2, mul(sub(at(t0), c), r2 / r));
+                }
                 let r2 = match turned {
                     Some(_) => len(sub(a2, c2)),
                     None => 0.5 * (len(sub(a2, c2)) + len(sub(b2, c2))),
@@ -1603,17 +1859,54 @@ pub struct Shapes {
     fam_small: HashMap<i64, Vec<i64>>,
     /// instance id → (symbol id, own family doc id if nested, transform)
     instances: Vec<(i64, i64, i64, Trf)>,
+    /// Flexible ducts and pipes: id, points along the axis, radius.
+    flex: Vec<(i64, Vec<V3>, f64)>,
+    insulations: Vec<Insulation>,
+    /// What each connector (element, index) of ducts, pipes, their fittings and insulation is
+    /// joined to.
+    joints: HashMap<(i64, i64), Vec<(i64, i64)>>,
+    /// The connectors of each family document (by root).
+    fam_connectors: HashMap<i64, Vec<FamConnector>>,
+    /// How far each takeoff goes past its connector to the main (feet).
+    takeoffs: HashMap<i64, f64>,
+    /// Sweep along arcs made of straight pieces → the most each turns.
+    segmented: HashMap<i64, f64>,
+    /// Insulation type -> its material.
+    insulation_mats: HashMap<i64, i64>,
     /// symbol id → (m_famId, m_familyId)
     symbols: HashMap<i64, (i64, i64)>,
     /// material element -> its colour; element -> its family parameter element values
-    mat_colors: HashMap<i64, [u8; 3]>,
-    mat_patterned: crate::det::HashSet<i64>,
+    mat_colors: HashMap<i64, Paint>,
+    /// material element -> its surface pattern, that one's colour
+    mat_patterned: HashMap<i64, (i64, [u8; 3])>,
+    /// Transparent materials with a surface pattern.
+    mat_clear: crate::det::HashSet<i64>,
     mat_cut: crate::det::HashSet<i64>,
+    mat_cut_solid: HashMap<i64, [u8; 3]>,
     /// family parameter -> its name
     param_names: HashMap<i64, String>,
     elem_values: HashMap<i64, HashMap<i64, i64>>,
     /// Type width and height (feet) of the family symbols that have them (doors, windows).
     sym_size: HashMap<i64, (f64, f64)>,
+    /// The linear arrays of each family document (by root) whose step is kept when their count
+    /// changes: the parameter that counts them, how many the document holds, their groups in
+    /// order.
+    arrays: HashMap<i64, Vec<(i64, i64, Vec<i64>)>>,
+    /// A form's group (an array repeats groups).
+    group_of: HashMap<i64, i64>,
+    /// What a family's elements are aligned to (locked), both ways: a sketch's curves and a form's
+    /// ends to reference planes.
+    aligned: HashMap<i64, Vec<i64>>,
+    /// The curve elements of a sketch or path, a path's curve -> the sketch's curve it was picked
+    /// on, a sketch -> its sketch plane, that -> the plane it lies on.
+    sketch_curves: HashMap<i64, Vec<i64>>,
+    curve_src: HashMap<i64, i64>,
+    /// Lines whose length a parameter labels: that parameter.
+    labelled_lines: HashMap<i64, i64>,
+    /// Arcs of sketches whose radius a parameter labels: that parameter, its value there.
+    labelled_arcs: HashMap<i64, (i64, f64)>,
+    sketch_plane_id: HashMap<i64, i64>,
+    plane_host: HashMap<i64, i64>,
     /// The reference planes of each family document (by root): id, kind (`m_refName`: 0-8
     /// left, centre, right, front, centre, back, bottom, centre, top), origin, normal (feet).
     ref_planes: HashMap<i64, Vec<(i64, i64, V3, V3)>>,
@@ -1621,17 +1914,34 @@ pub struct Shapes {
     /// (`m_refFaces`): first its left … top references (kinds 0-8: such a plane, else its
     /// extents), then its other reference planes by id (origin, normal, feet).
     sym_faces: HashMap<i64, Vec<Option<(V3, V3)>>>,
+    /// The dimensions between reference planes of each family document (by root).
+    plane_dims: HashMap<i64, Vec<PlaneDim>>,
+    /// The extrusions that stand for the host in the documents of face-based families: never
+    /// part of the family.
+    sample_hosts: crate::det::HashSet<i64>,
+    /// The levels of family documents (a dimension may hold to one): the height.
+    fam_levels: HashMap<i64, f64>,
+    /// The formulas of each family type's parameters, the size tables of each family.
+    formulas: HashMap<i64, Vec<(i64, Expr)>>,
+    size_tables: HashMap<i64, std::collections::HashMap<String, Table>>,
+    /// The type a nested instance takes in a type of its host, where the file has none of those
+    /// sizes: (host type, instance) -> a type made for it (a negative id).
+    nested_type: HashMap<(i64, i64), i64>,
     /// Flipped instances having their own type (sizes of their own): its faces are flipped
     /// with it (the signs of the family axes).
     inst_signs: HashMap<i64, [f64; 3]>,
     /// Length values of each family type's parameters (feet).
     sym_lengths: HashMap<i64, HashMap<i64, f64>>,
-    /// A nested family type's parameters driven by its host family's: (host, its own).
+    /// A nested family type's or instance's parameters driven by its host family's: (host, its
+    /// own).
     sym_driven: HashMap<i64, Vec<(i64, i64)>>,
     /// Integer values (yes/no…) of each family type's parameters.
     sym_ints: HashMap<i64, HashMap<i64, i64>>,
     /// The angles of each family document that a parameter labels: (parameter, value).
     labelled_angles: HashMap<i64, Vec<(i64, f64)>>,
+    /// The radius and diameter dimensions of family documents a parameter labels: (parameter,
+    /// value, the circle's centre, its radius)
+    labelled_radii: HashMap<i64, Vec<(i64, f64, V3, f64)>>,
     /// Family forms whose visibility a family parameter drives: (shown by default, parameter).
     form_shown: HashMap<i64, (bool, i64)>,
     /// Meshes of the boundary representations stored by stairs, landings, parts and roofs.
@@ -1701,6 +2011,18 @@ struct Mep {
     /// Direction of the height.
     up: V3,
     round: bool,
+}
+
+/// The insulation of a duct, a pipe or a fitting, or a duct's lining.
+struct Insulation {
+    id: i64,
+    /// The type.
+    ty: i64,
+    /// Its thickness (feet), negative inside its host (a lining).
+    grow: f64,
+    /// From its first end to its second one (feet): its stored curve stays where its host was
+    /// when it was made, not turned.
+    chord: V3,
 }
 
 fn planes_of(tr: &Tree, field: &str) -> Vec<(V3, V3, V3, [f64; 4])> {
@@ -1788,6 +2110,244 @@ fn mep(m: &Mep) -> Option<Mesh> {
     };
     let out = solid(&f, &[sec], &[], 0.0, len, None);
     (!out.tri.is_empty()).then_some(out)
+}
+
+/// A connector of a family document.
+struct FamConnector {
+    index: i64,
+    /// The form it sits on.
+    form: i64,
+    /// A rectangular one: the direction of its width, its width and height (the parameter that
+    /// gives each, the document's value).
+    rect: Option<(V3, [(Option<i64>, f64); 2])>,
+    /// The parameter that gives the radius of a round one.
+    radius: Option<i64>,
+    /// Its direction out of the family.
+    out: V3,
+}
+
+/// A connector of a fitting: where it is, its direction out of the fitting (none: not known), the
+/// points of the form it sits on (none: on no form), that form's id.
+struct Seat {
+    at: V3,
+    out: Option<V3>,
+    pts: Vec<V3>,
+    form: i64,
+    /// A rectangular one: the direction of its width, its width and height.
+    rect: Option<(V3, f64, f64)>,
+    /// The radius of a round one.
+    radius: Option<f64>,
+    /// How far the fitting goes straight from it before it turns.
+    lead: f64,
+    /// The most each piece turns of an elbow made of straight ones.
+    segment: Option<f64>,
+    /// How far the fitting goes past it: a takeoff, into its main.
+    past: f64,
+    /// It sits on a nested family (a flange).
+    nested: bool,
+}
+
+impl Seat {
+    /// What the insulation starts from there, across `n`: the connector's own section (a flange
+    /// round it is not insulated), else its form's.
+    fn section(&self, n: V3, grow: f64) -> Option<(Vec<V3>, Option<(V3, f64)>)> {
+        let Some((u, w, h)) = self.rect else {
+            let Some(r) = self.radius else { return grown_section(&self.pts, self.at, n, grow) };
+            let u = norm(cross(n, if n[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] }))?;
+            return Some((ring(self.at, u, cross(n, u), r + grow), Some((self.at, r + grow))));
+        };
+        let u = norm(sub(u, mul(n, dot(u, n))))?;
+        let (u, v) = (mul(u, w * 0.5 + grow), mul(cross(n, u), h * 0.5 + grow));
+        Some(([(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(a, b)| add(self.at, add(mul(u, a), mul(v, b)))).to_vec(), None))
+    }
+}
+
+/// The outline (convex) of `pts` in the plane through `o` across `n`, grown by `grow`, and its
+/// centre and radius when it is round (a pipe's: the circle round it).
+fn grown_section(pts: &[V3], o: V3, n: V3, grow: f64) -> Option<(Vec<V3>, Option<(V3, f64)>)> {
+    let u = norm(cross(n, if n[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] }))?;
+    let v = cross(n, u);
+    let at = |q: [f64; 2]| add(o, add(mul(u, q[0]), mul(v, q[1])));
+    let mut p: Vec<[f64; 2]> = pts.iter().map(|&q| sub(q, o)).filter(|&d| dot(d, n).abs() < 3e-3).map(|d| [dot(d, u), dot(d, v)]).collect();
+    p.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    p.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-4 && (a[1] - b[1]).abs() < 1e-4);
+    // its convex hull, counter-clockwise, without the points along its sides
+    let half = |it: &mut dyn Iterator<Item = [f64; 2]>| {
+        let mut h: Vec<[f64; 2]> = Vec::new();
+        for q in it {
+            while let [.., a, b] = h[..] {
+                let (d, e) = ([b[0] - a[0], b[1] - a[1]], [q[0] - b[0], q[1] - b[1]]);
+                if d[0] * e[1] - d[1] * e[0] > 1e-3 * d[0].hypot(d[1]) * e[0].hypot(e[1]) {
+                    break;
+                }
+                h.pop();
+            }
+            h.push(q);
+        }
+        h.pop();
+        h
+    };
+    let mut h = half(&mut p.iter().copied());
+    h.extend(half(&mut p.iter().rev().copied()));
+    if h.len() < 3 {
+        return None;
+    }
+    let ext = |a: usize| h.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, m), q| (l.min(q[a]), m.max(q[a])));
+    let c = [0, 1].map(|a| (ext(a).0 + ext(a).1) * 0.5);
+    let far = |q: &[f64; 2]| (q[0] - c[0]).hypot(q[1] - c[1]);
+    let (r0, r) = h.iter().map(far).fold((f64::INFINITY, 0.0_f64), |(l, m), r| (l.min(r), m.max(r)));
+    if h.len() >= 6 && r0 > 0.97 * r {
+        let r = r + grow;
+        return (r > 1e-3).then(|| (ring(at(c), u, v, r), Some((at(c), r))));
+    }
+    let k = h.len();
+    let out = |i: usize| {
+        let (a, b) = (h[i % k], h[(i + 1) % k]);
+        let l = (b[0] - a[0]).hypot(b[1] - a[1]);
+        [(b[1] - a[1]) / l, (a[0] - b[0]) / l]
+    };
+    let grown = (0..k).map(|i| {
+        let (a, b) = (out(i + k - 1), out(i));
+        let f = grow / (1.0 + a[0] * b[0] + a[1] * b[1]);
+        at([h[i][0] + (a[0] + b[0]) * f, h[i][1] + (a[1] + b[1]) * f])
+    });
+    Some((grown.collect(), None))
+}
+
+/// A circle.
+fn ring(c: V3, u: V3, v: V3, r: f64) -> Vec<V3> {
+    (0..32).map(|k| (k as f64 * std::f64::consts::TAU / 32.0).sin_cos()).map(|(s, k)| add(c, add(mul(u, r * k), mul(v, r * s)))).collect()
+}
+
+/// The insulation of a fitting, `grow` thick, as Revit builds it: the forms its connectors sit
+/// on grown on every side but at the connectors, where it stops. Straight between two connectors
+/// that face away, round the turn between others, past the end of a cap or of a takeoff (whose
+/// other connector sits on no form).
+fn insulate(seats: &[Seat], grow: f64) -> Option<Mesh> {
+    let (near, d, first) = seats.iter().filter(|s| !s.pts.is_empty()).find_map(|s| {
+        let d = mul(s.out?, -1.0);
+        Some((s, d, s.section(d, grow)?))
+    })?;
+    let mut others = seats.iter().filter(|s| !std::ptr::eq(*s, near));
+    let (a, other) = (near.at, others.next());
+    if others.next().is_some() {
+        return branch(seats, grow);
+    }
+    if let Some((o, e)) = other.and_then(|o| Some((o, o.out?))).filter(|(_, e)| dot(*e, d) < 0.9999) {
+        return bend(outline(first.0, d), (a, d), (o.at, e), [near.lead, o.lead], near.segment);
+    }
+    // its far end: the other connector, or the end of the form
+    let (len, end) = match other {
+        Some(o) => {
+            o.out?;
+            // (a round connector amid its form, where its outline is not round: as the first)
+            let end = o.section(d, grow).filter(|s| s.1.is_some() || first.1.is_none() || o.rect.is_some());
+            (dot(sub(o.at, a), d) + if o.pts.is_empty() { o.past + grow } else if o.form == near.form { o.past } else { 0.0 }, end)
+        }
+        None => (near.pts.iter().map(|&p| dot(sub(p, a), d)).fold(0.0, f64::max) + grow, None),
+    };
+    if len < 1e-3 {
+        return None;
+    }
+    let (mut l0, c0) = first;
+    let (l1, c1) = end.unwrap_or_else(|| (l0.clone(), c0));
+    let mut l1: Vec<V3> = l1.iter().map(|&p| add(p, mul(d, len - dot(sub(p, a), d)))).collect();
+    // a flange: round all along at its widest
+    if let (true, Some((c0, r0)), Some((c1, r1))) = (near.nested, c0, c1) {
+        let across = |p: V3| sub(p, mul(d, dot(p, d)));
+        let span = dot(sub(c1, c0), d).max(1e-9);
+        let wide = near.pts.iter().chain(other.map_or(&[][..], |o| &o.pts)).filter_map(|&p| {
+            let s = (dot(sub(p, a), d) / span).clamp(0.0, 1.0);
+            let q = across(sub(p, add(c0, mul(sub(c1, c0), s))));
+            let r = dot(q, q).sqrt() + grow;
+            (r > (r0 + (r1 - r0) * s) * 1.03).then_some(r)
+        });
+        let wide = wide.fold(0.0, f64::max);
+        if wide > 0.0 {
+            for (l, c, r) in [(&mut l0, c0, r0), (&mut l1, c1, r1)] {
+                l.iter_mut().for_each(|p| *p = add(*p, mul(across(sub(*p, c)), wide / r - 1.0)));
+            }
+        }
+    }
+    blend(&outline(l0, d), &outline(l1, d), 0.0, 0.0)
+}
+
+/// The insulation of a tee: its run, and its branch down to the run's axis outside it.
+fn branch(seats: &[Seat], grow: f64) -> Option<Mesh> {
+    let [a, b, c] = seats else { return None };
+    let (a, b, c) = [(a, b, c), (a, c, b), (b, c, a)].into_iter().find(|(a, b, _)| a.out.zip(b.out).is_some_and(|(a, b)| dot(a, b) < -0.999))?;
+    let seat = |s: &Seat| Seat { pts: s.pts.clone(), ..*s };
+    let run = insulate(&[seat(a), seat(b)], grow)?;
+    let d = mul(c.out?, -1.0);
+    let l = c.section(d, grow)?.0;
+    let deep = mul(d, dot(sub(a.at, c.at), d));
+    let mut m = blend(&outline(l.clone(), d), &outline(l.iter().map(|&p| add(p, deep)).collect(), d), 0.0, 0.0)?;
+    m.cut([&run].into_iter());
+    append(&mut m, &run, &Trf::new([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], [0.0; 3]));
+    Some(m)
+}
+
+/// A closed outline across `d`, as a sketch.
+fn outline(l: Vec<V3>, d: V3) -> SketchData {
+    let x = sub(l[1], l[0]);
+    SketchData { user: -1, plane: Some((l[0], x, cross(d, x))), curves: vec![l.iter().chain(&l[..1]).copied().collect()], exact: Vec::new() }
+}
+
+/// An outline swept from `a` along `d` round to `b` along `e`: `legs` straight at both ends, an
+/// arc between them, or straight pieces, each turning `segment` at most. What would pass the
+/// line it turns about stops there.
+fn bend(outline: SketchData, (a, d): (V3, V3), (b, e): (V3, V3), legs: [f64; 2], segment: Option<f64>) -> Option<Mesh> {
+    let cos = dot(d, e).clamp(-1.0, 1.0);
+    let side = norm(sub(e, mul(d, cos)))?;
+    // where their lines meet: how far from each
+    let w = sub(b, a);
+    let sin2 = 1.0 - cos * cos;
+    let (s, t) = ((dot(w, d) - dot(w, e) * cos) / sin2, (dot(w, e) - dot(w, d) * cos) / sin2);
+    let tan = (s - legs[0]).min(t - legs[1]);
+    if cos < -0.999 || tan < 1e-3 {
+        return None;
+    }
+    let x = add(a, mul(d, s));
+    let half = cos.acos() * 0.5;
+    let r = tan / half.tan();
+    let start = add(x, mul(d, -tan));
+    let c = add(start, mul(side, r));
+    let axis = norm(cross(d, side))?;
+    // (its ends are the connectors themselves, where it turns from there)
+    let (n, i0, i1) = match segment {
+        Some(max) => {
+            let n = (half * 2.0 / max - 1e-6).ceil();
+            (n, 0, n as usize)
+        }
+        None => {
+            let n = (half * 2.0 / std::f64::consts::FRAC_PI_2 * 12.0).ceil().max(3.0);
+            (n, usize::from(s - tan < 1e-2), n as usize + usize::from(t - tan >= 1e-2))
+        }
+    };
+    let at = |i: usize| match segment {
+        // (the corners of a line round the arc, half a step from it at both ends)
+        Some(_) => add(c, mul(sub(rotate(start, c, axis, half * (2.0 * i as f64 + 1.0) / n), c), 1.0 / (half / n).cos())),
+        None => rotate(start, c, axis, half * 2.0 * i as f64 / n),
+    };
+    let turns: Vec<V3> = (i0..i1).map(at).collect();
+    let mut path = vec![a];
+    if i0 == 0 {
+        // (twice along the leg: else its end is taken for that of an arc)
+        path.push(mul(add(a, *turns.first()?), 0.5));
+    }
+    path.extend(turns);
+    path.push(b);
+    let mut m = sweep(&outline, &SketchData { user: -1, plane: None, curves: vec![path], exact: Vec::new() })?;
+    let (mid, last) = (sub(rotate(start, c, axis, half), c), sub(rotate(start, c, axis, half * 2.0), c));
+    for p in &mut m.pos {
+        let q = sub(p.map(|x| x as f64 / FEET), c);
+        let on = mul(axis, dot(q, axis));
+        let leg = (legs[0] > 1e-3 && dot(q, d) < 0.0 && dot(q, side) < 0.0) || (legs[1] > 1e-3 && dot(q, e) > 0.0 && dot(q, last) > 0.0);
+        if !leg && dot(sub(q, on), mid) < 0.0 {
+            *p = add(c, on).map(|x| (x * FEET) as f32);
+        }
+    }
+    Some(m)
 }
 
 /// A box along a beam's location line `a`→`b` (feet), its section solved from the element's
@@ -1941,6 +2501,7 @@ fn append(out: &mut Mesh, m: &Mesh, t: &Trf) {
             (q[2] * FEET) as f32,
         ]);
     }
+    out.tubes.extend(m.tubes.iter().map(|w| Tube { ends: w.ends.map(|p| t.apply(p)), seam: t.lin(w.seam), ..w.clone() }));
     out.tri.extend(m.tri.iter().map(|tr| {
         if flip {
             [tr[0] + base, tr[2] + base, tr[1] + base]
@@ -2231,6 +2792,11 @@ fn box_bars(lo: V3, hi: V3, n: i64, sp: f64, r: f64) -> Vec<Vec<V3>> {
 
 /// Appends a hexagonal tube of radius `r` along the polyline `line` (feet) to `m` (metres).
 fn tube(m: &mut Mesh, line: &[V3], r: f64) {
+    tube_of(m, line, r, 6);
+}
+
+/// The same with `sides` sides.
+fn tube_of(m: &mut Mesh, line: &[V3], r: f64, sides: usize) {
     let line: Vec<V3> = line
         .iter()
         .copied()
@@ -2239,7 +2805,6 @@ fn tube(m: &mut Mesh, line: &[V3], r: f64) {
     if line.len() < 2 {
         return;
     }
-    const K: usize = 6;
     let mut prev_u: Option<V3> = None;
     let base = m.pos.len() as u32;
     let mut rings = 0u32;
@@ -2255,8 +2820,8 @@ fn tube(m: &mut Mesh, line: &[V3], r: f64) {
         let Some(u) = u else { continue };
         let v = cross(t, u);
         prev_u = Some(u);
-        for k in 0..K {
-            let ang = std::f64::consts::TAU * k as f64 / K as f64;
+        for k in 0..sides {
+            let ang = std::f64::consts::TAU * k as f64 / sides as f64;
             let q = add(line[i], add(mul(u, r * ang.cos()), mul(v, r * ang.sin())));
             m.pos.push([
                 (q[0] * FEET) as f32,
@@ -2267,12 +2832,10 @@ fn tube(m: &mut Mesh, line: &[V3], r: f64) {
         rings += 1;
     }
     for i in 0..rings.saturating_sub(1) {
-        for k in 0..K as u32 {
-            let (a, b) = (
-                base + i * K as u32 + k,
-                base + i * K as u32 + (k + 1) % K as u32,
-            );
-            let (c, d) = (a + K as u32, b + K as u32);
+        let n = sides as u32;
+        for k in 0..n {
+            let (a, b) = (base + i * n + k, base + i * n + (k + 1) % n);
+            let (c, d) = (a + n, b + n);
             m.tri.push([a, b, d]);
             m.tri.push([a, d, c]);
         }
@@ -2573,6 +3136,16 @@ fn sized(
     inside.then_some(m)
 }
 
+/// Whether a profile's loops are circles about its origin.
+fn is_round(loops: &[Vec<V3>]) -> bool {
+    !loops.is_empty()
+        && loops.iter().all(|l| {
+            let r = l.iter().map(|p| p[0].hypot(p[1]));
+            let (lo, hi) = r.fold((f64::INFINITY, 0.0f64), |(lo, hi), r| (lo.min(r), hi.max(r)));
+            l.len() > 8 && hi - lo < 1e-4 * hi
+        })
+}
+
 fn param(tr: &Tree, id: i64) -> Option<f64> {
     let set = tr.objs.get(tr.root.ptr("m_pParamValueSetDouble")?)?;
     set.list("m_paramSet")
@@ -2584,9 +3157,191 @@ fn param(tr: &Tree, id: i64) -> Option<f64> {
         })
 }
 
+/// A family instance's solids in its family's frame: they, their boxes, how the family's were
+/// stretched to its type.
+type Sized = std::rc::Rc<(Vec<Mesh>, Vec<Option<([f32; 3], [f32; 3])>>, Option<Stretch>)>;
+
+/// Gives the families' solids the sizes of their instances' types, nested families included.
+struct Sizer<'a> {
+    shapes: &'a Shapes,
+    /// each family's own solids at its document's sizes, and the forms they come from
+    by_fam: &'a HashMap<i64, Vec<Mesh>>,
+    src_of: &'a HashMap<i64, Vec<i64>>,
+    /// its solids hidden by default that a parameter shows for some types
+    extra: &'a HashMap<i64, Vec<(i64, Mesh)>>,
+    voids: &'a HashMap<i64, Vec<(i64, Mesh)>>,
+    forms2: HashMap<i64, &'a Form2>,
+    /// The blends whose ends have a labelled radius.
+    labelled_ends: crate::det::HashSet<i64>,
+    /// the sketch of each extrusion, the sketch of each curve
+    sketch_of: &'a HashMap<i64, i64>,
+    curve_sketch: &'a HashMap<i64, i64>,
+    /// the instances nested in a family: id, type, the type's family, place
+    nested: &'a HashMap<i64, Vec<(i64, i64, i64, Trf)>>,
+    /// families drawn only as plan symbols
+    plan_only: &'a crate::det::HashSet<i64>,
+    types_of: &'a HashMap<i64, Vec<i64>>,
+    doc_ext: HashMap<i64, Option<Vec<Option<f64>>>>,
+    /// by type, by instance when it is flipped, by what its host gives it
+    done: HashMap<(i64, i64, Vec<(i64, i64)>), Sized>,
+}
+
+impl Sizer<'_> {
+    /// The solids of instance `id` of type `sym` of family document `f`: the family's own at
+    /// the type's sizes, those its parameters hide left empty, then those of its nested
+    /// families, each at the sizes of the type its host gives it. `given`: see `Shapes::given`.
+    fn parts(&mut self, id: i64, f: i64, sym: i64, given: Vec<(i64, i64)>, depth: u32) -> Sized {
+        // (the size is capped against runaway nesting)
+        const CAP: usize = 400_000;
+        let sh = self.shapes;
+        let key = (sym, if sh.inst_signs.contains_key(&id) { id } else { 0 }, given);
+        let given = &key.2[..];
+        if let Some(r) = self.done.get(&key) {
+            return r.clone();
+        }
+        let own = self.by_fam.get(&f).map_or(&[][..], |v| v);
+        let src = self.src_of.get(&f).map_or(&[][..], |v| v);
+        let mut inner: Vec<Mesh> = Vec::new();
+        // those of them already at this type's sizes: where they are placed
+        let mut sized: HashMap<usize, V3> = HashMap::default();
+        let mut size: usize = own.iter().map(|m| m.pos.len()).sum();
+        for (n, nsym, nf, t) in self.nested.get(&f).map_or(&[][..], |v| v) {
+            // a 2D symbol nested in a family (flow arrows…) has no volume: Revit shows it only
+            // in the views and states its parameters select
+            if depth >= 4 || *nf == f || size > CAP || self.plan_only.contains(nf) || !sh.form_shows(*n, sym, given) {
+                continue;
+            }
+            let made = sh.nested_type.get(&(sym, *n)).copied();
+            let nsym = &made.unwrap_or(*nsym);
+            for m in &self.parts(*n, *nf, *nsym, sh.given(sym, given, *n, *nsym), depth + 1).0 {
+                let mut q = Mesh::default();
+                append(&mut q, m, t);
+                q.runs.iter_mut().for_each(|r| r.1 = sh.hosted(r.1, *n, *nsym));
+                size += q.pos.len();
+                if made.is_some() {
+                    sized.insert(inner.len(), t.or);
+                }
+                inner.push(q);
+            }
+        }
+        let solid = own.iter().chain(&inner).filter_map(|m| m.bbox()).fold(None, |acc: Option<(V3, V3)>, (lo, hi)| {
+            let (lo, hi) = (lo.map(|x| x as f64 / FEET), hi.map(|x| x as f64 / FEET));
+            Some(match acc {
+                Some((a, b)) => ([a[0].min(lo[0]), a[1].min(lo[1]), a[2].min(lo[2])], [b[0].max(hi[0]), b[1].max(hi[1]), b[2].max(hi[2])]),
+                None => (lo, hi),
+            })
+        });
+        let types_of = self.types_of;
+        let Fitted { all: stretch, split } = sh.stretch_for(id, f, sym, solid, own, &mut self.doc_ext, &|r| types_of.get(&r).cloned().unwrap_or_default());
+        // where the planes part, a sketch of a form follows those it and the form are aligned to
+        let at = |form: i64, sk: i64| -> Stretch {
+            let base = stretch.clone().unwrap_or_default();
+            let Some(mv) = &split else { return base };
+            let mut ids = sh.aligned.get(&form).cloned().unwrap_or_default();
+            sh.planes_of_sketch(sk, self.curve_sketch, &mut ids);
+            base.with(ids.iter().filter_map(|p| mv.get(p)))
+        };
+        let forms: Vec<&Form2> = src.iter().filter_map(|i| self.forms2.get(i).copied()).collect();
+        let turns = sh.turns(&forms, sym, &at);
+        // its sweeps rebuilt for the sizes (arcs kept round, profiles resized), cut again by the
+        // family's voids rebuilt too; its other solids stretched
+        let swept = |fid: Option<&i64>| -> Option<Mesh> {
+            let g = self.forms2.get(fid?).filter(|g| split.is_some() || !matches!(g.kind, Kind::Blend { .. }) || self.labelled_ends.contains(&g.id))?;
+            sh.resweep(g, sym, &|sk| at(g.id, sk), &turns)
+        };
+        let stretched = |fid: Option<&i64>, m: &Mesh| -> Mesh {
+            let sk = match fid.and_then(|i| self.forms2.get(i)).map(|g| &g.kind) {
+                Some(Kind::Revolution { sketch, .. }) => Some(*sketch),
+                Some(_) => None,
+                None => fid.and_then(|i| self.sketch_of.get(i)).copied(),
+            };
+            fid.zip(sk).map_or_else(|| stretch.clone().unwrap_or_default(), |(i, sk)| at(*i, sk)).mesh(m)
+        };
+        let resized = stretch.is_some() || split.is_some() || !turns.is_empty();
+        // (None: one only stretches, it would no longer meet the solids rebuilt)
+        let voids: Option<Vec<Mesh>> = self.voids.get(&f).filter(|_| resized).map_or(&[][..], |v| v).iter().map(|(i, _)| swept(Some(i))).collect();
+        let at_size = |fid: Option<&i64>, m: &Mesh| -> Mesh {
+            let mut r = if !resized {
+                m.clone()
+            } else if let Some((voids, mut r)) = voids.as_ref().zip(swept(fid)) {
+                r.cut(voids.iter());
+                r
+            } else {
+                stretched(fid, m)
+            };
+            if m.pos.len() == r.pos.len() {
+                sh.round(f, sym, m, &mut r);
+            }
+            r
+        };
+        let mut parts: Vec<Mesh> = own
+            .iter()
+            .enumerate()
+            .map(|(k, m)| match src.get(k) {
+                // hidden by a family parameter for this type
+                Some(&fid) if !sh.form_shows(fid, sym, given) => Mesh::default(),
+                fid => at_size(fid, m),
+            })
+            .collect();
+        // its arrays at the type's count: the first member where the type puts it, the others
+        // each a step from the last
+        for (label, num, groups) in sh.arrays.get(&f).map_or(&[][..], |v| v) {
+            let Some(n) = sh.int_of(sym, given, *label).filter(|n| n != num && (1..=1000).contains(n)) else { continue };
+            let of = |g: &i64| -> Vec<usize> { (0..src.len().min(own.len())).filter(|&k| sh.group_of.get(&src[k]) == Some(g)).collect() };
+            let mid = |ks: &[usize]| -> Option<V3> {
+                let (lo, hi) = own[*ks.first()?].bbox()?;
+                Some(std::array::from_fn(|a| (lo[a] as f64 + hi[a] as f64) * 0.5 / FEET))
+            };
+            let members: Vec<Vec<usize>> = groups.iter().map(of).collect();
+            let Some((first, step)) = members.first().and_then(|m| mid(m)).zip(members.get(1).and_then(|m| mid(m))).map(|(p, q)| (p, sub(q, p))) else { continue };
+            // (along an axis of the family)
+            let Some(a) = (0..3).find(|&a| step[a].abs() > 1e-6 && (0..3).all(|b| b == a || step[b].abs() < 1e-6)) else { continue };
+            let size = members[0].iter().map(|&k| own[k].pos.len()).sum::<usize>();
+            if size * n as usize > CAP {
+                continue;
+            }
+            let base = stretch.clone().unwrap_or_default();
+            for &k in &members[0] {
+                let mut all = Mesh::default();
+                for i in 0..n {
+                    let mut st = base.clone();
+                    st.0[a] = vec![(first[a], base.map(a, first[a]) + step[a] * i as f64)];
+                    append(&mut all, &st.mesh(&own[k]), &Trf::new([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], [0.0; 3]));
+                }
+                parts[k] = if parts[k].tri.is_empty() { Mesh::default() } else { all };
+            }
+            for &k in members[1..].iter().flatten() {
+                parts[k] = Mesh::default();
+            }
+        }
+        for (fid, m) in self.extra.get(&f).map_or(&[][..], |v| v) {
+            if sh.form_shows(*fid, sym, given) {
+                parts.push(at_size(Some(fid), m));
+            }
+        }
+        parts.extend(inner.iter().enumerate().map(|(k, m)| match (&stretch, sized.get(&k)) {
+            (None, _) => m.clone(),
+            (Some(st), None) => st.mesh(m),
+            (Some(st), Some(&o)) => {
+                let mut q = Mesh::default();
+                append(&mut q, m, &Trf::new([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], sub(st.apply(o), o)));
+                q
+            }
+        }));
+        let boxes = parts.iter().map(|m| m.bbox()).collect();
+        let r = Sized::new((parts, boxes, stretch));
+        // (a flipped instance's own type serves it alone)
+        if depth > 0 || key.1 == 0 {
+            self.done.insert(key, r.clone());
+        }
+        r
+    }
+}
+
 impl Shapes {
     /// Element classes read.
-    const CLASSES: [&'static str; 40] = [
+    const CLASSES: [&'static str; 47] = [
+        "ConnectorElem",
         "ParamElemFamily",
         "MaterialElem",
         "ContFooting",
@@ -2615,6 +3370,7 @@ impl Shapes {
         "BlendElem",
         "SweptBlendElem",
         "AngularDim",
+        "RadialDim",
         "Family",
         "FamilyInstance",
         "FamilySymbol",
@@ -2627,6 +3383,11 @@ impl Shapes {
         "FilledRegion",
         "FormElem",
         "RefPlane",
+        "Pattern",
+        "Alignment",
+        "CurveElem",
+        "LinearDimString",
+        "Level",
     ];
 
     /// Element classes read, by tag.
@@ -2638,7 +3399,7 @@ impl Shapes {
             }
         }
         for &t in s.classes.keys() {
-            if s.isa(t, "RbsSingleCurve") {
+            if s.isa(t, "RbsSingleCurve") || s.name(t).starts_with("RbsFlex") || INSULATION.iter().any(|c| s.isa(t, c)) || INSULATION_TYPES.contains(&s.name(t)) {
                 want[t as usize] = true;
             }
         }
@@ -2651,7 +3412,18 @@ impl Shapes {
         if tr.root.int("m_unplacedOwnerId").unwrap_or(-1) != -1 {
             return;
         }
-        if s.isa(t, "RbsSingleCurve") {
+        let placed = tr.root.int("m_famId").is_none_or(|f| f <= 0);
+        for c in tr.objs.iter().filter(|o| placed && s.name(o.tag) == "Connector") {
+            let to: Vec<(i64, i64)> = c.list("m_arrRefs").iter().filter_map(|r| Some((r.int("m_id")?, r.int("m_nIndex")?))).collect();
+            if let (false, Some(i)) = (to.is_empty(), c.int("m_nIndex")) {
+                self.joints.insert((tr.id, i), to);
+            }
+        }
+        if let Some(c) = INSULATION.iter().find(|c| s.isa(t, c)) {
+            self.insulation(tr, *c == "RbsDuctLining");
+        } else if INSULATION_TYPES.contains(&s.name(t)) {
+            self.insulation_mats.extend(tr.root.int("m_renderStyleId").filter(|m| *m > 0).map(|m| (tr.id, m)));
+        } else if s.isa(t, "RbsSingleCurve") || s.name(t).starts_with("RbsFlex") {
             self.mep_curve(s, s.name(t), tr);
         } else {
             self.element(s, s.name(t), tr)
@@ -2729,17 +3501,17 @@ impl Shapes {
         root: i64,
         sym: i64,
         solid: Option<(V3, V3)>,
+        own: &[Mesh],
         doc_ext: &mut HashMap<i64, Option<Vec<Option<f64>>>>,
         types: &dyn Fn(i64) -> Vec<i64>,
-    ) -> Option<Stretch> {
-        let faces = self.sym_faces.get(&sym)?;
-        let planes = self.ref_planes.get(&root)?;
+    ) -> Fitted {
+        let (Some(faces), Some(planes)) = (self.sym_faces.get(&sym), self.ref_planes.get(&root)) else { return Fitted::default() };
         let axis = |(o, n): (V3, V3)| -> Option<(usize, f64)> {
             (0..3).find(|&a| n[a].abs() > 0.999).map(|a| (a, o[a]))
         };
         let named = |k: i64| (0..=8).contains(&k);
         if faces.len() != 9 + planes.iter().filter(|p| !named(p.1)).count() {
-            return None;
+            return Fitted::default();
         }
         let mut by_kind: [Option<(V3, V3)>; 9] = [None; 9];
         for p in planes.iter().filter(|p| named(p.1)) {
@@ -2761,9 +3533,21 @@ impl Shapes {
                 })
             }).map(|f| f[..9].iter().map(|t| t.and_then(axis).map(|(_, x)| x)).collect())
         });
-        let build = |sg: [f64; 3]| -> Option<Stretch> {
+        // whether a plane of the document holds a solid, by a side or its middle
+        let holds = |(o, n): (V3, V3)| {
+            axis((o, n)).is_none_or(|(a, x)| {
+                own.iter().filter_map(|m| m.bbox()).any(|(lo, hi)| {
+                    let (lo, hi) = (lo[a] as f64 / FEET, hi[a] as f64 / FEET);
+                    [lo, hi, (lo + hi) * 0.5].iter().any(|v| (v - x).abs() < 1e-3)
+                })
+            })
+        };
+        let build = |sg: [f64; 3], only: bool| -> Option<Stretch> {
             let mut axes: [Vec<(f64, f64)>; 3] = Default::default();
             for (d, t) in &mine {
+                if only && !holds(*d) {
+                    continue;
+                }
                 if let (Some((a, x)), Some((b, y))) = (axis(*d), axis(*t)) {
                     if a == b {
                         axes[a].push((x, y * sg[a]));
@@ -2790,15 +3574,197 @@ impl Shapes {
         };
         // a flipped instance's own type is flipped with it: its faces unflipped (taking the
         // reading whose planes move least)
-        let mut best = build([1.0; 3]);
+        // (planes that cross in the type, a grating's clips set from both ends: those that hold
+        // a solid of the family)
+        let mut best = build([1.0; 3], false).or_else(|| build([1.0; 3], true));
         if let Some(sg) = self.inst_signs.get(&inst) {
-            if let Some(b) = build(*sg) {
+            if let Some(b) = build(*sg, false).or_else(|| build(*sg, true)) {
                 if best.as_ref().is_none_or(|a| b.amount() < a.amount()) {
                     best = Some(b);
                 }
             }
         }
-        best.filter(|s| s.amount() > 1e-6)
+        let moves = |sg: [f64; 3]| -> Moves {
+            let to = |p: &(i64, i64, V3, V3), k: usize| {
+                let ((a, x), (b, y)) = (axis((p.2, p.3))?, axis((*faces.get(k)?)?)?);
+                (a == b).then_some((p.0, (a, x, y * sg[a])))
+            };
+            let named_planes = planes.iter().filter(|p| named(p.1)).filter_map(|p| to(p, p.1 as usize));
+            named_planes.chain(planes.iter().filter(|p| !named(p.1)).enumerate().filter_map(|(i, p)| to(p, 9 + i))).collect()
+        };
+        let far = |m: &Moves| m.values().map(|(_, x, y)| (x - y).abs()).sum::<f64>();
+        let mut mv = moves([1.0; 3]);
+        if let Some(m) = self.inst_signs.get(&inst).map(|sg| moves(*sg)).filter(|m| far(m) < far(&mv)) {
+            mv = m;
+        }
+        // (or a side of the solids crosses them)
+        let split = build([1.0; 3], false).is_none() || mv.values().any(|p| mv.values().any(|q| p.0 == q.0 && (p.1 < q.1 + 1e-6 && p.2 > q.2 + 1e-6)));
+        Fitted { all: best.filter(|s| s.amount() > 1e-6), split: split.then_some(mv) }
+    }
+
+    /// The reference planes sketch or path `sk` follows: those its curves are aligned to (a
+    /// path's: also those of the sketch's curves it was picked on) and the one it lies on.
+    fn planes_of_sketch(&self, sk: i64, on: &HashMap<i64, i64>, out: &mut Vec<i64>) {
+        let host = |sk: i64| self.plane_host.get(self.sketch_plane_id.get(&sk)?).copied();
+        out.extend(host(sk));
+        for c in self.sketch_curves.get(&sk).map_or(&[][..], |v| v) {
+            let src = self.curve_src.get(c);
+            out.extend(src.and_then(|c| host(*on.get(c)?)));
+            for c in [Some(c), src].into_iter().flatten() {
+                out.extend(self.aligned.get(c).map_or(&[][..], |v| v));
+            }
+        }
+    }
+
+    /// Makes the types nested families take in their hosts' types where the file has none of
+    /// those sizes: each formula worked out from the lengths the host gives, the planes moved to
+    /// their dimensions. `fams`: the family document of each type.
+    fn size_nested(&mut self, fams: &HashMap<i64, i64>, nested: &HashMap<i64, Vec<(i64, i64, i64, Trf)>>) {
+        let mut hosts: Vec<(i64, i64, u32)> = self.instances.iter().filter(|i| i.2 <= 0).filter_map(|i| Some((i.1, *fams.get(&i.1)?, 0))).collect();
+        let mut seen: crate::det::HashSet<i64> = Default::default();
+        let mut made: HashMap<(i64, Vec<(i64, i64)>), i64> = HashMap::default();
+        while let Some((sym, f, depth)) = hosts.pop() {
+            if depth >= 4 || !seen.insert(sym) {
+                continue;
+            }
+            for (n, nsym, nf, _) in nested.get(&f).map_or(&[][..], |v| v) {
+                let Some(own) = self.sym_lengths.get(nsym) else { continue };
+                // (its own parameters, and its type's)
+                let given: Vec<(i64, f64)> = [n, nsym].into_iter().filter_map(|i| self.sym_driven.get(i)).flatten().filter_map(|&(p, q)| Some((q, self.length_of(sym, p)?))).filter(|(q, v)| *v != 0.0 && own.get(q).is_some_and(|o| *o != 0.0 && (o - v).abs() > 1e-6)).collect();
+                if given.is_empty() {
+                    hosts.push((*nsym, *nf, depth + 1));
+                    continue;
+                }
+                let key = (*nsym, given.iter().map(|(q, v)| (*q, (v * 1e6).round() as i64)).collect());
+                let new = made.len() as i64;
+                let v = *made.entry(key).or_insert(-1000 - new);
+                if !self.sym_lengths.contains_key(&v) {
+                    self.make_type(v, *nsym, *nf, &given);
+                }
+                self.nested_type.insert((sym, *n), v);
+                hosts.push((v, *nf, depth + 1));
+            }
+        }
+    }
+
+    /// Type `v` of family document `root`: type `sym` given other lengths.
+    fn make_type(&mut self, v: i64, sym: i64, root: i64, given: &[(i64, f64)]) {
+        let mut lengths = self.sym_lengths.get(&sym).cloned().unwrap_or_default();
+        let mut ints = self.sym_ints.get(&sym).cloned().unwrap_or_default();
+        lengths.extend(given.iter().copied());
+        let none = Default::default();
+        let tables = self.symbols.get(&sym).and_then(|s| self.size_tables.get(&s.1)).unwrap_or(&none);
+        let formulas = self.formulas.get(&sym).map_or(&[][..], |f| f);
+        // (a formula may use another's result: until nothing changes)
+        for _ in 0..12 {
+            let mut same = true;
+            for (p, e) in formulas {
+                // (a yes/no or a whole number is kept apart from the lengths)
+                let of = |q: i64| lengths.get(&q).copied().filter(|x| *x != 0.0).or_else(|| ints.get(&q).map(|i| *i as f64)).or_else(|| lengths.get(&q).copied());
+                let Some(x) = e.value(&of, tables) else { continue };
+                let whole = ints.get(p).is_some_and(|i| *i != 0) || (lengths.get(p) == Some(&0.0) && matches!(e, Expr::Binary(6..=8, _) | Expr::Call(11..=13, _)));
+                if of(*p).is_some_and(|o| (o - x).abs() < 1e-9) {
+                    continue;
+                }
+                same = false;
+                if whole {
+                    ints.insert(*p, x.round() as i64);
+                } else {
+                    lengths.insert(*p, x);
+                }
+            }
+            if same {
+                break;
+            }
+        }
+        if let Some(faces) = self.sym_faces.get(&sym).and_then(|f| self.place_planes(root, f, &lengths)) {
+            self.sym_faces.insert(v, faces);
+        }
+        if let Some(s) = self.symbols.get(&sym).copied() {
+            self.symbols.insert(v, s);
+        }
+        self.sym_lengths.insert(v, lengths);
+        self.sym_ints.insert(v, ints);
+    }
+
+    /// The reference faces `faces` of a type of family document `root`, moved to the lengths
+    /// `lengths` of another: from the planes through the family's origin on, each plane as its
+    /// dimensions to those placed put it; those no dimension reaches stay.
+    fn place_planes(&self, root: i64, faces: &[Option<(V3, V3)>], lengths: &HashMap<i64, f64>) -> Option<Vec<Option<(V3, V3)>>> {
+        let planes = self.ref_planes.get(&root)?;
+        let named = |k: i64| (0..=8).contains(&k);
+        if faces.len() != 9 + planes.iter().filter(|p| !named(p.1)).count() {
+            return None;
+        }
+        let axis = |n: V3| (0..3).find(|&a| n[a].abs() > 0.999);
+        // each plane: its face, its axis, its place in the document, its new one once known
+        let mut rest = 8;
+        let mut at: HashMap<i64, (usize, usize, f64, Option<f64>)> = HashMap::default();
+        for p in planes {
+            let k = if named(p.1) { p.1 as usize } else { rest += 1; rest };
+            let (Some(a), Some(Some((o, n)))) = (axis(p.3), faces.get(k)) else { continue };
+            if axis(*n) == Some(a) {
+                at.insert(p.0, (k, a, p.2[a], (p.2[a].abs() < 1e-6 && o[a].abs() < 1e-6).then_some(0.0)));
+            }
+        }
+        // (a family's level stays)
+        for d in self.plane_dims.get(&root)?.iter().flat_map(|d| &d.planes) {
+            if let Some(z) = self.fam_levels.get(d) {
+                at.insert(*d, (usize::MAX, 2, *z, Some(*z)));
+            }
+        }
+        let value = |p: i64| -> Option<f64> {
+            let name = self.param_names.get(&p)?;
+            lengths.iter().find(|(q, _)| self.param_names.get(q) == Some(name)).map(|(_, v)| *v)
+        };
+        let dims: Vec<&PlaneDim> = self.plane_dims.get(&root)?.iter().filter(|d| d.planes.len() > 1 && d.planes.iter().all(|p| at.contains_key(p))).collect();
+        // the length between two planes a parameter labels
+        let span = |a: i64, b: i64| dims.iter().find(|d| d.label.is_some() && (d.planes == [a, b] || d.planes == [b, a])).and_then(|d| value(d.label?));
+        loop {
+            let mut found: Vec<(i64, f64)> = Vec::new();
+            for d in &dims {
+                let ps: Vec<(i64, f64, Option<f64>)> = d.planes.iter().map(|p| (*p, at[p].2, at[p].3)).collect();
+                let (first, last) = (ps[0], ps[ps.len() - 1]);
+                let Some(&(_, x0, Some(y0))) = ps.iter().find(|p| p.2.is_some()) else { continue };
+                if ps.iter().all(|p| p.2.is_some()) {
+                    continue;
+                }
+                // how far each goes for a step of the document's
+                let scale = if d.equal && ps.len() > 2 {
+                    let two = ps.iter().find_map(|p| p.2.filter(|_| (p.1 - x0).abs() > 1e-6).map(|y| (y - y0) / (p.1 - x0)));
+                    two.or_else(|| span(first.0, last.0).map(|v| v / (last.1 - first.1).abs()))
+                } else if let (Some(v), 2) = (d.label.and_then(value), ps.len()) {
+                    Some(v / (last.1 - first.1).abs())
+                } else if d.locked && d.label.is_none() {
+                    Some(1.0)
+                } else {
+                    None
+                };
+                // (planes at one place in the document: which side is not known)
+                let Some(k) = scale.filter(|k| k.is_finite()) else { continue };
+                found.extend(ps.iter().filter(|p| p.2.is_none()).map(|p| (p.0, y0 + (p.1 - x0) * k)));
+            }
+            if found.is_empty() {
+                break;
+            }
+            for (p, y) in found {
+                let e = at.get_mut(&p)?;
+                e.3 = e.3.or(Some(y));
+            }
+        }
+        // (the extents no plane holds are not known)
+        let mut out = faces.to_vec();
+        for k in 0..9 {
+            if !planes.iter().any(|p| p.1 == k as i64) {
+                out[k] = None;
+            }
+        }
+        for (k, a, _, y) in at.into_values() {
+            if let (Some(Some(f)), Some(y)) = (out.get_mut(k), y) {
+                f.0[a] = y;
+            }
+        }
+        Some(out)
     }
 
     /// Whether family form `id` is read: shown, or hidden by default but shown by a family
@@ -2811,29 +3777,157 @@ impl Shapes {
         shown.0 || shown.1 != -1
     }
 
-    /// Whether family form `fid` shows in a family instance of type `sym`: the value `sym`
-    /// gives the family parameter driving its visibility, else its own.
-    fn form_shows(&self, fid: i64, sym: i64) -> bool {
+    /// Whether family form (or nested instance) `fid` shows in a family instance of type `sym`:
+    /// the value of the family parameter driving its visibility, else its own.
+    fn form_shows(&self, fid: i64, sym: i64, given: &[(i64, i64)]) -> bool {
         let Some(&(def, p)) = self.form_shown.get(&fid) else { return true };
-        let Some(name) = self.param_names.get(&p) else { return def };
-        self.sym_ints
-            .get(&sym)
-            .and_then(|v| v.iter().find(|(q, _)| self.param_names.get(q) == Some(name)))
-            .map_or(def, |(_, v)| *v != 0)
+        self.int_of(sym, given, p).map_or(def, |v| v != 0)
+    }
+
+    /// The integer value (yes/no…) of family parameter `p` in type `sym` (matched by name):
+    /// the one its host gives it (`given`), else the type's.
+    fn int_of(&self, sym: i64, given: &[(i64, i64)], p: i64) -> Option<i64> {
+        let name = self.param_names.get(&p)?;
+        let named = |q: &i64| self.param_names.get(q) == Some(name);
+        given.iter().find(|(q, _)| named(q)).map(|(_, v)| *v).or_else(|| self.sym_ints.get(&sym)?.iter().find(|(q, _)| named(q)).map(|(_, v)| *v))
+    }
+
+    /// The integer values that a host of type `sym` gives the parameters of its nested instance
+    /// `n` of type `nsym`, where they are not that type's.
+    fn given(&self, sym: i64, given: &[(i64, i64)], n: i64, nsym: i64) -> Vec<(i64, i64)> {
+        let own = self.sym_ints.get(&nsym);
+        let l = self.sym_driven.get(&n).map_or(&[][..], |v| v);
+        l.iter().filter_map(|&(p, q)| Some((q, self.int_of(sym, given, p)?))).filter(|(q, v)| own.and_then(|o| o.get(q)).is_some_and(|o| o != v)).collect()
+    }
+
+    /// The material of a solid of nested instance `n` of type `nsym`, as its host sees it: the
+    /// host's parameter driving the nested one's (matched by name), else the instance's own
+    /// value, else its type's.
+    fn hosted(&self, m: Mat, n: i64, nsym: i64) -> Mat {
+        let Mat::Param(p) = m else { return m };
+        let name = self.param_names.get(&p);
+        let same = |q: i64| q == p || (name.is_some() && self.param_names.get(&q) == name);
+        let driven = [n, nsym].iter().filter_map(|i| self.sym_driven.get(i)).flatten().find(|d| same(d.1)).map(|d| Mat::Param(d.0));
+        driven.or_else(|| [n, nsym].iter().filter_map(|i| self.elem_values.get(i)).flatten().find(|v| same(*v.0)).map(|v| Mat::Elem(*v.1))).unwrap_or(m)
+    }
+
+    /// The arcs of family document `fam`'s sweep paths whose angle type `sym` changes, their
+    /// sketches moved by `at` (path sketch).
+    fn turns(&self, forms: &[&Form2], sym: i64, at: &dyn Fn(i64, i64) -> Stretch) -> Vec<Turn> {
+        let lines = |path: i64| {
+            let ids = self.sketch_curves.get(&path).map_or(&[][..], |v| v).iter().filter_map(|c| self.curve_src.get(c));
+            self.sketches.get(&path).map_or(&[][..], |k| &k.exact[..]).iter().zip(ids)
+        };
+        let mut out: Vec<Turn> = Vec::new();
+        let paths = || forms.iter().filter_map(|f| match f.kind {
+            Kind::Sweep { path, .. } | Kind::SweptBlend { path, .. } => Some((*f, path)),
+            _ => None,
+        });
+        for (f, path) in paths() {
+            for e in self.sketches.get(&path).map_or(&[][..], |k| &k.exact[..]) {
+                let Exact::Arc { c, x, y, r, t0, t1 } = *e else { continue };
+                if self.arc_angle(f.fam, sym, (t1 - t0).abs()).is_none() {
+                    continue;
+                }
+                let st = at(f.id, path);
+                let axis = cross(x, y);
+                let frame = |c: V3, p: V3| -> Option<[V3; 3]> {
+                    let u = norm(sub(p, c))?;
+                    Some([p, mul(cross(axis, u), (t1 - t0).signum()), u])
+                };
+                let end = add(c, add(mul(x, r * t1.cos()), mul(y, r * t1.sin())));
+                let Some(&p) = e.stretched(&st, &|a| self.arc_angle(f.fam, sym, a), &|c, r| self.arc_radius(f.fam, sym, c, r)).last() else { continue };
+                let (Some(doc), Some(new)) = (frame(c, end), frame(st.apply(c), p)) else { continue };
+                if out.iter().any(|t| dot(sub(t.doc[0], end), sub(t.doc[0], end)) < 1e-12) {
+                    continue;
+                }
+                out.push(Turn { doc, new, along: Vec::new() });
+            }
+        }
+        for t in &mut out {
+            // the lines past it, end to end, at their labelled lengths
+            let mut on: Vec<(f64, f64, f64)> = paths()
+                .flat_map(|(_, p)| lines(p))
+                .filter_map(|(e, id)| {
+                    let Exact::Line(a, b) = *e else { return None };
+                    let (a, b) = (t.past(a)?, t.past(b)?);
+                    let l = self.labelled_lines.get(id).and_then(|p| self.length_of(sym, *p));
+                    Some((a.min(b), a.max(b), l.unwrap_or((a - b).abs())))
+                })
+                .collect();
+            on.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+            t.along.push((0.0, 0.0));
+            for (a, b, l) in on {
+                let &(s, n) = t.along.last().unwrap();
+                if (a - s).abs() < 1e-6 && b > a + 1e-6 {
+                    t.along.push((b, n + l));
+                }
+            }
+        }
+        out
     }
 
     /// Sweep `f` rebuilt for type `sym`'s sizes: its path moved by `st` (its arcs kept round,
     /// their radius from their moved centre and ends), its profile family's sizes as the
     /// parameters of `sym` drive them (a profile sketch moved by `st`). None when its path is
     /// not made of lines and arcs.
-    fn resweep(&self, f: &Form2, sym: i64, st: &Stretch) -> Option<Mesh> {
-        if let Kind::SweptBlend { path, ends } = f.kind {
+    fn resweep(&self, f: &Form2, sym: i64, at: &dyn Fn(i64) -> Stretch, turns: &[Turn]) -> Option<Mesh> {
+        let moved = |e: &Exact, st: &Stretch| match *e {
+            Exact::Line(a, b) => turns.iter().find_map(|t| t.line(a, b)),
+            _ => None,
+        }
+        .unwrap_or_else(|| e.stretched(st, &|a| self.arc_angle(f.fam, sym, a), &|c, r| self.arc_radius(f.fam, sym, c, r)));
+        if let Kind::Blend { first, second } = f.kind {
+            let mut sk: Vec<(&i64, &SketchData)> = self.sketches.iter().filter(|(_, d)| d.user == f.id).collect();
+            sk.sort_by_key(|(id, _)| **id);
+            let [(ia, a), (ib, b)] = sk[..] else { return None };
+            let n = sketch_frame(a.plane, &loops_from(&a.curves).0)?.n;
+            // each end raised to its place, then moved with the planes its sketch follows
+            let end = |i: i64, d: &SketchData, up: f64| {
+                let (st, up) = (at(i), mul(n, up));
+                SketchData {
+                    user: d.user,
+                    plane: d.plane.map(|(o, x, y)| (st.apply(add(o, up)), x, y)),
+                    curves: self.profile_curves((f.fam, i), sym, d, &st, up),
+                    exact: Vec::new(),
+                }
+            };
+            let mut m = blend(&end(*ia, a, first), &end(*ib, b, second), 0.0, 0.0)?;
+            m.runs = vec![(0, f.mat)];
+            m.vis = vec![(0, f.vis)];
+            m.cats = vec![(0, if f.cat > 0 { crate::rvt_annot::scoped(f.fam, f.cat) } else { -1 })];
+            return Some(m);
+        }
+        if let Kind::Revolution { sketch, a0, a1 } = f.kind {
+            // (its profile moved, then turned: the circles stay round)
+            let (d, st) = (self.sketches.get(&sketch)?, at(sketch));
+            let d = SketchData {
+                user: d.user,
+                plane: d.plane.map(|(o, x, y)| (st.apply(o), x, y)),
+                curves: d.curves.iter().map(|c| c.iter().map(|p| st.apply(*p)).collect()).collect(),
+                exact: Vec::new(),
+            };
+            let mut m = revolution(&d, a0, a1)?;
+            m.runs = vec![(0, f.mat)];
+            m.vis = vec![(0, f.vis)];
+            m.cats = vec![(0, if f.cat > 0 { crate::rvt_annot::scoped(f.fam, f.cat) } else { -1 })];
+            return Some(m);
+        }
+        if let Kind::SweptBlend { path, mut ends } = f.kind {
             let b = self.sketches.get(&path)?;
             if b.exact.is_empty() {
                 return None;
             }
-            let path2 = SketchData { user: b.user, plane: None, curves: b.exact.iter().map(|e| e.stretched(st, &|a| self.arc_angle(f.fam, sym, a))).collect(), exact: Vec::new() };
-            let mut m = self.swept_blend(&path2, ends, Some(sym), Some(st))?;
+            // its profiles' offsets the family's parameters drive (x, y of the first, the second)
+            for &(p, prop) in self.sym_driven.get(&f.id).map_or(&[][..], |v| v) {
+                let k = match prop { -1001822 => (0, 0), -1001823 => (0, 1), -1001827 => (1, 0), -1001828 => (1, 1), _ => continue };
+                if let Some(v) = self.length_of(sym, p) {
+                    ends[k.0].2[k.1] = v;
+                }
+            }
+            let st = &at(path);
+            let path2 = SketchData { user: b.user, plane: None, curves: b.exact.iter().map(|e| moved(e, st)).collect(), exact: Vec::new() };
+            let mut m = self.swept_blend(&path2, ends, Some(sym), Some(at))?;
             m.runs = vec![(0, f.mat)];
             m.vis = vec![(0, f.vis)];
             m.cats = vec![(0, if f.cat > 0 { crate::rvt_annot::scoped(f.fam, f.cat) } else { -1 })];
@@ -2844,14 +3938,18 @@ impl Shapes {
         if b.exact.is_empty() {
             return None;
         }
-        let path2 = SketchData { user: b.user, plane: None, curves: b.exact.iter().map(|e| e.stretched(st, &|a| self.arc_angle(f.fam, sym, a))).collect(), exact: Vec::new() };
+        let st = &at(path);
+        let path2 = SketchData { user: b.user, plane: None, curves: b.exact.iter().map(|e| moved(e, st)).collect(), exact: Vec::new() };
         let a = match self.sketches.get(&profile) {
-            Some(a) => SketchData {
-                user: a.user,
-                plane: a.plane.map(|(o, x, y)| (st.apply(o), x, y)),
-                curves: a.curves.iter().map(|c| c.iter().map(|p| st.apply(*p)).collect()).collect(),
-                exact: Vec::new(),
-            },
+            Some(a) => self.carried(f.fam, sym, (profile, a), b, st).unwrap_or_else(|| {
+                let st = at(profile);
+                SketchData {
+                    user: a.user,
+                    plane: a.plane.map(|(o, x, y)| (st.apply(o), x, y)),
+                    curves: self.profile_curves((f.fam, profile), sym, a, &st, [0.0; 3]),
+                    exact: Vec::new(),
+                }
+            }),
             None => {
                 let loops = self.sym_profile.get(&psym)?;
                 let [sx, sy] = self.profile_scale(psym, sym, loops);
@@ -2866,6 +3964,75 @@ impl Shapes {
         Some(m)
     }
 
+    /// Profile `a` drawn inside an arc of path `path` whose angle type `sym` changes: taken
+    /// along to as far on the new arc, at its labelled radius.
+    fn carried(&self, fam: i64, sym: i64, (id, a): (i64, &SketchData), path: &SketchData, st: &Stretch) -> Option<SketchData> {
+        let (o, x, y) = a.plane?;
+        let n = norm(cross(x, y))?;
+        for e in &path.exact {
+            let Exact::Arc { c, x: u, y: v, r, t0, t1 } = *e else { continue };
+            let Some(angle) = self.arc_angle(fam, sym, (t1 - t0).abs()).filter(|a| (a - (t1 - t0).abs()).abs() > 1e-6) else { continue };
+            let axis = cross(u, v);
+            // where the arc crosses the profile's plane at a right angle, between its ends
+            for s in [1.0, -1.0] {
+                let Some(e0) = norm(mul(cross(n, axis), s)) else { continue };
+                let p = add(c, mul(e0, r));
+                let t = (dot(e0, v).atan2(dot(e0, u)) - t0) * (t1 - t0).signum();
+                let part = t.rem_euclid(std::f64::consts::TAU) / (t1 - t0).abs();
+                if dot(sub(p, o), n).abs() > 1e-6 || !(1e-6..1.0 - 1e-6).contains(&part) {
+                    continue;
+                }
+                let new = e.stretched(st, &|a| self.arc_angle(fam, sym, a), &|c, r| self.arc_radius(fam, sym, c, r));
+                let c2 = st.apply(c);
+                let d = sub(*new.first()?, c2);
+                let (sin, cos) = (part * angle * (t1 - t0).signum()).sin_cos();
+                let p2 = add(c2, add(mul(d, cos), mul(cross(axis, d), sin)));
+                let e2 = norm(sub(p2, c2))?;
+                let turned = |q: V3| add(mul(e2, dot(q, e0)), add(mul(cross(axis, e2), dot(q, cross(axis, e0))), mul(axis, dot(q, axis))));
+                let to = |q: V3| add(p2, turned(sub(q, p)));
+                let curves = self.profile_curves((fam, id), sym, a, &Stretch::default(), [0.0; 3]);
+                return Some(SketchData {
+                    user: a.user,
+                    plane: Some((to(o), turned(x), turned(y))),
+                    curves: curves.iter().map(|l| l.iter().map(|q| to(*q)).collect()).collect(),
+                    exact: Vec::new(),
+                });
+            }
+        }
+        None
+    }
+
+    /// The curves of profile `d`, sketch `id` of family document `fam`, raised by `up`, moved by `st`: its
+    /// arcs about one centre (circles) at the radius a labelled dimension gives them in `sym`.
+    fn profile_curves(&self, (fam, id): (i64, i64), sym: i64, d: &SketchData, st: &Stretch, up: V3) -> Vec<Vec<V3>> {
+        let alone = |c: V3| d.exact.iter().all(|e| matches!(e, Exact::Arc { c: o, .. } if dot(sub(*o, c), sub(*o, c)) < 1e-12));
+        let ids = self.sketch_curves.get(&id).map_or(&[][..], |v| v);
+        // (the dimension is on one of a circle's arcs; an unplaced profile's is measured elsewhere)
+        let on_curve = |r: f64| {
+            let same = d.exact.iter().zip(ids).filter(|(e, _)| matches!(e, Exact::Arc { r: q, .. } if (q - r).abs() < 1e-6));
+            let &(p, v) = same.map(|(_, id)| id).find_map(|id| self.labelled_arcs.get(id))?;
+            Some(self.length_of(sym, p)? / v).filter(|k| *k > 1e-6 && k.is_finite())
+        };
+        let size = |i: usize| match *d.exact.get(i)? {
+            Exact::Arc { c, r, .. } if d.exact.len() == d.curves.len() && alone(c) => Some((c, on_curve(r).or_else(|| Some(self.arc_radius(fam, sym, c, r)? / r))?)),
+            _ => None,
+        };
+        let curve = |(i, l): (usize, &Vec<V3>)| match size(i) {
+            Some((c, k)) => {
+                let c2 = st.apply(add(c, up));
+                l.iter().map(|p| add(c2, mul(sub(*p, c), k))).collect()
+            }
+            None => l.iter().map(|p| st.apply(add(*p, up))).collect(),
+        };
+        d.curves.iter().enumerate().map(curve).collect()
+    }
+
+    /// The length parameter `p` of a family document in type `sym` (matched by name).
+    fn length_of(&self, sym: i64, p: i64) -> Option<f64> {
+        let name = self.param_names.get(&p)?;
+        self.sym_lengths.get(&sym)?.iter().find(|(q, _)| self.param_names.get(q) == Some(name)).map(|(_, v)| *v)
+    }
+
     /// The angle type `sym` gives an arc of family document `fam` of angle `span` (radians)
     /// when an angle dimension of that angle is labelled by a parameter: that parameter's
     /// value in `sym` (matched by name).
@@ -2874,21 +4041,62 @@ impl Shapes {
             eprintln!("ANGLE fam {fam} sym {sym} span {span} dims {:?}", self.labelled_angles.get(&fam));
         }
         let (p, _) = self.labelled_angles.get(&fam)?.iter().find(|(_, v)| (v.abs() - span).abs() < 1e-6)?;
-        let name = self.param_names.get(p)?;
-        let v = self.sym_lengths.get(&sym)?.iter().find(|(q, _)| self.param_names.get(q) == Some(name)).map(|(_, v)| *v)?;
-        ((v - span).abs() > 1e-9).then_some(v)
+        self.length_of(sym, *p)
+    }
+
+    /// The radius type `sym` gives an arc of family document `fam` of centre `c` and radius `r`
+    /// when a labelled dimension measures it.
+    fn arc_radius(&self, fam: i64, sym: i64, c: V3, r: f64) -> Option<f64> {
+        let near = |d: &&(i64, f64, V3, f64)| (d.3 - r).abs() < 1e-6 && dot(sub(d.2, c), sub(d.2, c)) < 1e-12 && d.1 > 1e-6;
+        let d = self.labelled_radii.get(&fam)?.iter().find(near)?;
+        Some(r * self.length_of(sym, d.0)? / d.1).filter(|r| *r > 1e-6)
+    }
+
+    /// The circles of family document `fam`'s solid `m` that a labelled dimension sizes given
+    /// type `sym`'s radius in `out`, the same solid moved to the type's planes (which leaves
+    /// them ovals).
+    fn round(&self, fam: i64, sym: i64, m: &Mesh, out: &mut Mesh) {
+        let (Some(dims), Some(vals)) = (self.labelled_radii.get(&fam), self.sym_lengths.get(&sym)) else { return };
+        let len = |v: V3| dot(v, v).sqrt();
+        for k in 0..m.tubes.len() {
+            let t = &m.tubes[k];
+            let Some(n) = norm(sub(t.ends[1], t.ends[0])) else { continue };
+            let off = |p: V3| {
+                let q = sub(p, t.ends[0]);
+                sub(q, mul(n, dot(q, n)))
+            };
+            let r = len(t.seam);
+            let Some(d) = dims.iter().find(|d| (d.3 - r).abs() < 1e-6 && len(off(d.2)) < 1e-6) else { continue };
+            let named = || {
+                let name = self.param_names.get(&d.0)?;
+                vals.iter().find(|(q, _)| self.param_names.get(q) == Some(name)).map(|(_, v)| *v)
+            };
+            let Some(v) = vals.get(&d.0).copied().or_else(named).filter(|v| *v > 1e-6 && d.1 > 1e-6) else { continue };
+            let r2 = r * v / d.1;
+            let (a, b) = (out.tubes[k].ends[0], out.tubes[k].ends[1]);
+            let l = dot(sub(t.ends[1], t.ends[0]), n);
+            for (p, q) in m.pos.iter().zip(out.pos.iter_mut()) {
+                let p = p.map(|x| x as f64 / FEET);
+                let o = off(p);
+                if (len(o) - r).abs() < 1e-4 {
+                    let at = add(a, mul(sub(b, a), dot(sub(p, t.ends[0]), n) / l));
+                    *q = add(at, mul(o, r2 / len(o))).map(|x| (x * FEET) as f32);
+                }
+            }
+            out.tubes[k].seam = mul(t.seam, r2 / r);
+        }
     }
 
     /// A swept blend: its two profiles across the ends of `path` (a straight one), joined.
     /// `sym`: the host type giving the profile families' sizes; `st`: the stretch moving its
     /// profile sketches.
-    fn swept_blend(&self, path: &SketchData, ends: [(i64, i64, [f64; 3], bool); 2], sym: Option<i64>, st: Option<&Stretch>) -> Option<Mesh> {
+    fn swept_blend(&self, path: &SketchData, ends: [(i64, i64, [f64; 3], bool); 2], sym: Option<i64>, at: Option<&dyn Fn(i64) -> Stretch>) -> Option<Mesh> {
         let (pc, po) = loops_from(&path.curves);
         let p = po.first().or(pc.first())?;
         let t = norm(sub(*p.last()?, p[0]))?;
         let place = |(sk, psym, off, flip): (i64, i64, [f64; 3], bool), o: V3| -> Option<SketchData> {
             if let Some(a) = self.sketches.get(&sk) {
-                return Some(match st {
+                return Some(match at.map(|at| at(sk)) {
                     Some(st) => SketchData {
                         user: a.user,
                         plane: a.plane.map(|(o, x, y)| (st.apply(o), x, y)),
@@ -2922,11 +4130,16 @@ impl Shapes {
             hi - lo
         };
         let (ex, ey) = (ext(0), ext(1));
+        let round = is_round(loops);
         for (i, (host, p)) in driven.iter().enumerate() {
             let (Some(&v0), Some(name)) = (own.get(p), self.param_names.get(host)) else { continue };
             let Some(v) = mine.iter().find(|(q, _)| self.param_names.get(q) == Some(name)).map(|(_, v)| *v) else { continue };
             if v0 <= 1e-9 || v <= 1e-9 {
                 continue;
+            }
+            // a round profile grows both ways with its diameter or its radius
+            if round && [ex, ex / 2.0].iter().any(|e| (v0 - e).abs() < 1e-6) {
+                return [v / v0; 2];
             }
             let near = |e: f64| (v0 - e).abs() < 1e-6;
             let a = match (near(ex), near(ey)) {
@@ -2953,6 +4166,61 @@ impl Shapes {
         self.fam_guid.iter().filter_map(|(f, g)| Some((*f, *self.content.get(g)?))).collect()
     }
 
+    fn insulation(&mut self, tr: &Tree, inside: bool) {
+        let r = &tr.root;
+        let Some(G::F(th)) = r.get("m_thickness") else { return };
+        let curve = r.ptr("m_pCurveDriver").and_then(|i| tr.objs.get(i)).and_then(|d| d.ptr("m_pCrv")).and_then(|i| tr.objs.get(i));
+        let chord = curve.and_then(|c| Some(mul(v3(c.fs("m_dirVec"))?, c.fs("m_endParams").and_then(|p| Some(p.get(1)? - p[0]))?)));
+        self.insulations.push(Insulation { id: tr.id, ty: r.int("m_idType").unwrap_or(-1), grow: if inside { -th } else { *th }, chord: chord.unwrap_or_default() });
+    }
+
+    /// Where the connectors of fittings are, and their directions out of them: at the end of the
+    /// duct or pipe joined there, else from the fitting's other end by its insulation. `dirs`:
+    /// those directions as the family has them.
+    fn connectors(&self, insulations: &[Insulation], dirs: &HashMap<(i64, i64), V3>) -> HashMap<(i64, i64), (V3, V3)> {
+        let mut at: HashMap<(i64, i64), (V3, V3)> = HashMap::default();
+        for m in &self.mep {
+            if let Some(d) = norm(sub(m.b, m.a)) {
+                at.insert((m.id, 0), (m.a, mul(d, -1.0)));
+                at.insert((m.id, 1), (m.b, d));
+            }
+        }
+        for (id, p, _) in &self.flex {
+            let back: Vec<V3> = p.iter().rev().copied().collect();
+            for (i, l) in [p, &back].into_iter().enumerate() {
+                at.extend(start_tangent(l).map(|t| ((*id, i as i64), (l[0], mul(t, -1.0)))));
+            }
+        }
+        let own: crate::det::HashSet<i64> = insulations.iter().map(|i| i.id).collect();
+        // (from one fitting to the next)
+        loop {
+            let known = at.len();
+            let mut more: Vec<((i64, i64), (V3, V3))> = Vec::new();
+            for (k, to) in self.joints.iter().filter(|(k, _)| !at.contains_key(k) && !own.contains(&k.0)) {
+                more.extend(to.iter().find_map(|t| at.get(t)).map(|&(p, d)| (*k, (p, mul(d, -1.0)))));
+            }
+            at.extend(more);
+            for i in insulations {
+                let ends = [0, 1].map(|e| self.joints.get(&(i.id, e)).and_then(|t| t.first()).copied());
+                let ([Some(a), Some(b)], Some(n)) = (ends, norm(i.chord)) else { continue };
+                let (from, to, c) = if at.contains_key(&a) { (a, b, i.chord) } else { (b, a, mul(i.chord, -1.0)) };
+                if let (Some(&(p, d)), false) = (at.get(&from), at.contains_key(&to)) {
+                    // (round its turn, whatever its angle; a straight one's face away, a tee's
+                    // branch is as in the family)
+                    let turned = sub(d, mul(n, 2.0 * dot(d, n)));
+                    let e = match (dirs.get(&from), dirs.get(&to)) {
+                        (Some(&f), Some(&e)) if dot(f, d) > 0.999 && (dot(f, e) < -0.999 || dirs.contains_key(&(a.0, 3))) => e,
+                        _ => turned,
+                    };
+                    at.insert(to, (add(p, c), e));
+                }
+            }
+            if at.len() == known {
+                return at;
+            }
+        }
+    }
+
     fn mep_curve(&mut self, s: &Schema, cls: &str, tr: &Tree) {
         let r = &tr.root;
         let num = |k: &str| match r.get(k) {
@@ -2962,6 +4230,11 @@ impl Shapes {
         let Some(w) = num("m_dWidthOrDiameter") else {
             return;
         };
+        // (a pipe's outside diameter, when known: its nominal one is only its name)
+        let w = tr.objs.iter().find_map(|o| match o.get("m_dOuterDiameter") {
+            Some(G::F(v)) if v.is_finite() && *v > 1e-4 && *v < 100.0 => Some(*v),
+            _ => None,
+        }).unwrap_or(w);
         let h = num("m_dHeight").unwrap_or(w);
         let Some(c) = r
             .ptr("m_pCurveDriver")
@@ -2971,6 +4244,11 @@ impl Shapes {
         else {
             return;
         };
+        // a flexible duct or pipe: round, along its spline
+        if s.name(c.tag) == "GHermiteSpline" {
+            self.flex.push((tr.id, hermite_points(c), w * 0.5));
+            return;
+        }
         if s.name(c.tag) != "GLine" {
             return;
         }
@@ -3010,7 +4288,25 @@ impl Shapes {
 
     fn element(&mut self, s: &Schema, cls: &str, tr: &Tree) {
         let id = tr.id;
+        let fam_doc = tr.root.int("m_famId").is_some_and(|f| f > 0);
         match cls {
+            "ConnectorElem" => {
+                let form = tr.root.ptr("m_oPlaneRef").and_then(|i| tr.objs.get(i)).and_then(|p| p.obj("m_geomRef")).and_then(|g| g.int("m_elemId"));
+                if let (Some(f), Some(i)) = (tr.root.int("m_famId"), tr.root.int("m_index")) {
+                    let driven = driven_of(tr, s);
+                    let size = |field: &str, prop: i64, d: &Obj| match d.get(field) {
+                        Some(G::F(v)) => Some((driven.iter().find(|p| p.1 == prop).map(|p| p.0), *v)),
+                        _ => None,
+                    };
+                    let face = tr.root.ptr("m_pFaceU").and_then(|i| tr.objs.get(i)).and_then(|f| f.ptr("m_pSurf")).and_then(|i| tr.objs.get(i));
+                    let out = face.and_then(|f| v3(f.fs("m_yVec"))).unwrap_or_default();
+                    let rect = tr.root.ptr("m_pDomain").and_then(|i| tr.objs.get(i)).filter(|d| d.int("m_eConnProfType") == Some(1)).and_then(|d| {
+                        let across = cross(v3(face?.fs("m_xVec"))?, v3(face?.fs("m_yVec"))?);
+                        Some((across, [size("m_dConnWidth", CONNECTOR_WIDTH, d)?, size("m_dConnHeight", CONNECTOR_HEIGHT, d)?]))
+                    });
+                    self.fam_connectors.entry(f).or_default().push(FamConnector { index: i, form: form.unwrap_or(-1), rect, radius: driven.iter().find(|p| p.1 == CONNECTOR_RADIUS).map(|p| p.0), out });
+                }
+            }
             "ContFooting" => {
                 // each segment: its profile loop swept along its straight driver line
                 for seg in tr
@@ -3345,6 +4641,7 @@ impl Shapes {
                         if h.abs() > 1e-6 && dot(d, d).sqrt() - h.abs() < 1e-6 {
                             self.forms.push(Form {
                                 id,
+                                circles: Vec::new(),
                                 fam: tr.root.int("m_famId").unwrap_or(-1),
                                 cat: tr.root.int("m_categoryId").unwrap_or(-1),
 mat: mat_of(tr, s),
@@ -3472,6 +4769,9 @@ void: tr.root.int("m_cutting").unwrap_or(0) != 0,
                 if !self.keep_form(id, tr, s) {
                     return;
                 }
+                if let Some(g) = tr.objs.iter().find(|o| s.name(o.tag) == "ElementGroupMembership").and_then(|o| o.int("m_groupId")) {
+                    self.group_of.insert(id, g);
+                }
                 let Some(h) = tr
                     .objs
                     .iter()
@@ -3487,6 +4787,7 @@ void: tr.root.int("m_cutting").unwrap_or(0) != 0,
                 let end = param(&tr, -1001801).unwrap_or(1.0);
                 self.forms.push(Form {
                     id,
+                    circles: circles_of(tr, s),
                     fam: tr.root.int("m_famId").unwrap_or(-1),
                     cat: tr.root.int("m_categoryId").unwrap_or(-1),
 mat: mat_of(tr, s),
@@ -3498,7 +4799,41 @@ void: tr.root.int("m_cutting").unwrap_or(0) != 0,
                     end,
                 });
             }
+            "Alignment" if fam_doc => {
+                let refs: Vec<i64> = tr.objs.iter().filter_map(|o| o.obj("m_geomRef")?.int("m_elemId")).collect();
+                if let [a, b] = refs[..] {
+                    self.aligned.entry(a).or_default().push(b);
+                    self.aligned.entry(b).or_default().push(a);
+                }
+            }
+            "LinearDimString" if fam_doc => {
+                let refs: Vec<i64> = tr.objs.iter().filter_map(|o| o.obj("m_geomRef")?.int("m_elemId")).collect();
+                let label = tr.root.list("m_ArrSegInfo").first().and_then(|g| g.int("m_paramId")).filter(|p| *p > 0);
+                if let ([a, b], Some(p)) = (&refs[..], label) {
+                    if a == b {
+                        self.labelled_lines.insert(*a, p);
+                    }
+                }
+                let flags = |bit: i64| tr.root.list("m_ArrSegInfo").iter().all(|g| g.int("m_flags").is_some_and(|f| f & bit != 0));
+                let dim = PlaneDim { planes: refs, label, equal: flags(2), locked: flags(1) };
+                self.plane_dims.entry(tr.root.int("m_famId").unwrap_or(-1)).or_default().push(dim);
+            }
+            "CurveElem" if fam_doc => {
+                let src = tr.objs.iter().find(|o| s.name(o.tag) == "EdgeRefCurveData").and_then(|o| o.obj("m_geomRef")?.int("m_elemId"));
+                if let Some(c) = src.filter(|c| *c > 0) {
+                    self.curve_src.insert(id, c);
+                }
+            }
+            "SketchPlane" if fam_doc => {
+                if let Some(h) = tr.objs.iter().find_map(|o| o.obj("m_geomRef")?.int("m_elemId")).filter(|h| *h > 0) {
+                    self.plane_host.insert(id, h);
+                }
+            }
             "VarSketch" | "Sketch" => {
+                if fam_doc {
+                    self.sketch_curves.insert(id, pair_ids(tr, &tr.root, "m_elemIdsPairSet"));
+                    self.sketch_plane_id.insert(id, tr.root.int("m_sketchPlaneId").unwrap_or(-1));
+                }
                 let mut plane = None;
                 if let Some(p) = tr.root.ptr("m_pPlane").and_then(|i| tr.objs.get(i)) {
                     if let (Some(o), Some(x), Some(y)) =
@@ -3535,6 +4870,9 @@ void: tr.root.int("m_cutting").unwrap_or(0) != 0,
                 }
             }
             "Path3d" => {
+                if let Some(g) = tr.objs.iter().find(|o| s.name(o.tag) == "Path3dGroupHelper").filter(|_| fam_doc) {
+                    self.sketch_curves.insert(id, pair_ids(tr, g, "m_pElemIdsPairSet"));
+                }
                 // 3D sweep path: open or closed curve loops, kept like a path sketch
                 let user = tr.root.int("m_userId").unwrap_or(-1);
                 let objs: Vec<&Obj> = tr
@@ -3569,6 +4907,10 @@ void: tr.root.int("m_cutting").unwrap_or(0) != 0,
                     return;
                 }
                 let fam = tr.root.int("m_famId").unwrap_or(-1);
+                let driven = driven_of(tr, s);
+                if !driven.is_empty() {
+                    self.sym_driven.insert(id, driven);
+                }
                 let kind =
                     match cls {
                         "RevolutionElem" => Kind::Revolution {
@@ -3577,6 +4919,9 @@ void: tr.root.int("m_cutting").unwrap_or(0) != 0,
                             a1: param(tr, -1001803).unwrap_or(std::f64::consts::TAU),
                         },
                         "SweepElem" => {
+                            if let (Some(1), Some(G::F(a))) = (tr.root.int("m_isTrajSegmented"), tr.root.get("m_maxSegmentAngle")) {
+                                self.segmented.insert(id, *a);
+                            }
                             let Some(pd) = tr.root.obj("m_profileData").or_else(|| {
                                 tr.root.ptr("m_profileData").and_then(|i| tr.objs.get(i))
                             }) else {
@@ -3631,6 +4976,16 @@ void: tr.root.int("m_cutting").unwrap_or(0) != 0,
                 });
             }
             "Family" => {
+                let tables = crate::rvt_formula::tables(tr, s);
+                if !tables.is_empty() {
+                    self.size_tables.insert(id, tables);
+                }
+                if let Some(G::Is(kinds) | G::Ids(kinds)) = tr.root.get("m_refTypeIds") {
+                    if let Some(G::Ps(refs)) = tr.root.get("m_refs") {
+                        let host = kinds.iter().zip(refs).filter(|(k, _)| **k == 7).filter_map(|(_, r)| tr.objs.get((*r)?)?.int("m_elemId"));
+                        self.sample_hosts.extend(host);
+                    }
+                }
                 let guid = tr
                     .root
                     .ptr("m_oFamDoc")
@@ -3692,12 +5047,26 @@ void: tr.root.int("m_cutting").unwrap_or(0) != 0,
                 if master != -1 && master != sym && (sx < 0.0 || sy < 0.0) {
                     self.inst_signs.insert(id, [sx, sy, 1.0]);
                 }
+                let ps = tr.objs.iter().filter(|o| s.name(o.tag) == "FamilyParams").flat_map(|o| o.list("m_params"));
+                if let Some(G::F(v)) = ps.filter(|p| p.int("m_paramId") == Some(TAKEOFF_PROJECTION)).find_map(|p| p.get("m_value")) {
+                    self.takeoffs.insert(id, *v);
+                }
                 let own = family_elem_values(tr, s);
                 if !own.is_empty() {
                     self.elem_values.insert(id, own);
                 }
-                self.instances
-                    .push((id, sym, tr.root.int("m_famId").unwrap_or(-1), t));
+                let host = tr.root.int("m_famId").unwrap_or(-1);
+                if host > 0 {
+                    // nested: hidden, or shown for some types of its host
+                    if let Some(shown) = family_shown(tr, s).filter(|v| *v != (true, -1)) {
+                        self.form_shown.insert(id, shown);
+                    }
+                    let driven = driven_of(tr, s);
+                    if !driven.is_empty() {
+                        self.sym_driven.insert(id, driven);
+                    }
+                }
+                self.instances.push((id, sym, host, t));
                 // geometry stored in the instance itself (masses, copied geometry)
                 if let Some(g) = tr
                     .objs
@@ -3744,6 +5113,22 @@ void: tr.root.int("m_cutting").unwrap_or(0) != 0,
                     }
                 }
             }
+            "RadialDim" => {
+                let fam = tr.root.int("m_famId").unwrap_or(-1);
+                let arc = tr.objs.iter().find(|o| s.name(o.tag) == "GArc").and_then(|o| Exact::of(o, s));
+                if let (true, Some(Exact::Arc { c, r, .. })) = (fam > 0, arc) {
+                    let dims = tr.root.list("m_ArrSegInfo").iter().filter_map(|g| match (g.int("m_paramId").filter(|p| *p > 0), g.get("m_lockedValue")) {
+                        (Some(p), Some(G::F(v))) => Some((p, *v, c, r)),
+                        _ => None,
+                    });
+                    let dims: Vec<_> = dims.collect();
+                    let curve = tr.objs.iter().find_map(|o| o.obj("m_geomRef")?.int("m_elemId"));
+                    if let (Some(curve), Some(d)) = (curve, dims.first()) {
+                        self.labelled_arcs.insert(curve, (d.0, d.1));
+                    }
+                    self.labelled_radii.entry(fam).or_default().extend(dims);
+                }
+            }
             "AngularDim" => {
                 let fam = tr.root.int("m_famId").unwrap_or(-1);
                 if fam > 0 {
@@ -3764,6 +5149,25 @@ void: tr.root.int("m_cutting").unwrap_or(0) != 0,
                     walk(&tr.root, &mut found);
                     tr.objs.iter().for_each(|o| walk(o, &mut found));
                     self.labelled_angles.entry(fam).or_default().extend(found);
+                }
+            }
+            // a linear array (`m_newElementPosition` 1: its dimension is from one to the next)
+            // shortcut: those dimensioned from first to last (2) keep the document's count,
+            // revisit when a family of the model changes one
+            "Pattern" => {
+                let (r, fam) = (&tr.root, tr.root.int("m_famId").unwrap_or(-1));
+                if fam > 0 && r.int("m_newElementPosition") == Some(1) {
+                    let ids = |k: &str| match r.get(k) {
+                        Some(G::Ids(v)) => v.clone(),
+                        _ => Vec::new(),
+                    };
+                    let groups = ids("m_origIds").into_iter().chain(ids("m_copyIdArrs")).collect();
+                    self.arrays.entry(fam).or_default().push((r.int("m_labelId").unwrap_or(-1), r.int("m_num").unwrap_or(0), groups));
+                }
+            }
+            "Level" if fam_doc => {
+                if let Some((o, _)) = tr.root.ptr("m_pSurface").and_then(|i| tr.objs.get(i)).and_then(plane_of) {
+                    self.fam_levels.insert(id, o[2]);
                 }
             }
             "RefPlane" => {
@@ -3848,11 +5252,19 @@ void: tr.root.int("m_cutting").unwrap_or(0) != 0,
                 if tr.root.ptr("m_pMaterial").and_then(|i| tr.objs.get(i)).and_then(|m| m.int("m_cutPatternId")).is_some_and(|p| p > 3) {
                     self.mat_cut.insert(id);
                 }
-                if tr.root.ptr("m_pMaterial").and_then(|i| tr.objs.get(i)).and_then(|m| m.int("m_surfacePatternId")).is_some_and(|p| p > 0) {
-                    self.mat_patterned.insert(id);
+                if let Some(m) = tr.root.ptr("m_pMaterial").and_then(|i| tr.objs.get(i)).filter(|m| m.int("m_cutPatternId") == Some(SOLID_FILL)) {
+                    let c = m.int("m_cutPatternColor").unwrap_or(0);
+                    self.mat_cut_solid.insert(id, [(c & 255) as u8, ((c >> 8) & 255) as u8, ((c >> 16) & 255) as u8]);
                 }
-                if let Some(c) = tr.root.ptr("m_pMaterial").and_then(|i| tr.objs.get(i)).and_then(|m| m.int("m_color")) {
-                    self.mat_colors.insert(id, [(c & 255) as u8, ((c >> 8) & 255) as u8, ((c >> 16) & 255) as u8]);
+                if tr.root.ptr("m_pMaterial").and_then(|i| tr.objs.get(i)).is_some_and(|m| matches!(m.get("m_transparency"), Some(G::F(t)) if *t > 0.0) && m.int("m_surfacePatternId").is_some_and(|p| p > 0)) {
+                    self.mat_clear.insert(id);
+                }
+                if let Some((p, c)) = tr.root.ptr("m_pMaterial").and_then(|i| tr.objs.get(i)).and_then(|m| Some((m.int("m_surfacePatternId").filter(|p| *p > 0)?, m.int("m_surfacePatternColor").unwrap_or(0)))) {
+                    self.mat_patterned.insert(id, (p, [(c & 255) as u8, ((c >> 8) & 255) as u8, ((c >> 16) & 255) as u8]));
+                }
+                if let Some((c, m)) = tr.root.ptr("m_pMaterial").and_then(|i| tr.objs.get(i)).and_then(|m| Some((m.int("m_color")?, m))) {
+                    let clear = if let Some(G::F(t)) = m.get("m_transparency") { *t } else { 0.0 };
+                    self.mat_colors.insert(id, ([(c & 255) as u8, ((c >> 8) & 255) as u8, ((c >> 16) & 255) as u8], opacity(clear)));
                 }
             }
             "FamilySymbol" => {
@@ -3888,14 +5300,19 @@ void: tr.root.int("m_cutting").unwrap_or(0) != 0,
                     if !ints.is_empty() {
                         self.sym_ints.insert(id, ints);
                     }
+                    let list = ps.list("m_params");
+                    let strings = list.iter().filter_map(|p| match p.get("m_str") {
+                        Some(G::S(t)) if !t.is_empty() => Some((p.int("m_paramId")?, t.clone())),
+                        _ => None,
+                    });
+                    let strings: std::collections::HashMap<i64, String> = strings.collect();
+                    let read = |p: &Obj| Some((p.int("m_paramId")?, Expr::read(tr, s, p.ptr("m_oExpression")?, &strings)?));
+                    let formulas: Vec<_> = list.iter().filter_map(read).collect();
+                    if !formulas.is_empty() {
+                        self.formulas.insert(id, formulas);
+                    }
                 }
-                let driven: Vec<(i64, i64)> = tr
-                    .objs
-                    .iter()
-                    .filter(|o| s.name(o.tag) == "FamilyParametrizedElemParamsCell")
-                    .flat_map(|o| o.list("m_paramDrivenData").iter())
-                    .filter_map(|d| Some((d.int("m_famParamId")?, d.int("m_elemPropId")?)))
-                    .collect();
+                let driven = driven_of(tr, s);
                 if !driven.is_empty() {
                     self.sym_driven.insert(id, driven);
                 }
@@ -3985,6 +5402,13 @@ void: tr.root.int("m_cutting").unwrap_or(0) != 0,
         for v in self.ref_planes.values_mut() {
             v.sort_by_key(|p| p.0);
         }
+        // the family documents that hold a sample host
+        let hosted: crate::det::HashSet<i64> = {
+            let of = |id: i64, fam: i64| self.sample_hosts.contains(&id).then_some(fam);
+            self.forms.iter().filter_map(|f| of(f.id, f.fam)).chain(self.forms2.iter().filter_map(|f| of(f.id, f.fam))).collect()
+        };
+        self.forms.retain(|f| !self.sample_hosts.contains(&f.id));
+        self.forms2.retain(|f| !self.sample_hosts.contains(&f.id));
         let t0 = std::time::Instant::now();
         if std::env::var_os("RVT_SHAPE_DEBUG").is_some() {
             eprintln!(
@@ -4013,6 +5437,35 @@ void: tr.root.int("m_cutting").unwrap_or(0) != 0,
         for m in &self.mep {
             if let Some(x) = mep(m) {
                 out.insert(m.id, x);
+            }
+        }
+        for (id, path, r) in &self.flex {
+            let mut m = Mesh::default();
+            tube_of(&mut m, path, *r, 32);
+            if !m.tri.is_empty() {
+                out.insert(*id, m);
+            }
+        }
+        // the insulation of ducts and pipes: their own solid, thicker (or thinner: a lining)
+        let host_of = |i: &Insulation| self.joints.get(&(i.id, 0)).or_else(|| self.joints.get(&(i.id, 1))).and_then(|t| t.first()).map(|t| t.0);
+        let insulations = std::mem::take(&mut self.insulations);
+        let covers: HashMap<i64, Vec<&Insulation>> = insulations.iter().fold(HashMap::default(), |mut by, i| {
+            if let Some(h) = host_of(i) {
+                by.entry(h).or_insert_with(Vec::new).push(i);
+            }
+            by
+        });
+        let mut covering: Vec<(i64, Mesh)> = Vec::new();
+        for m in &self.mep {
+            for i in covers.get(&m.id).into_iter().flatten() {
+                covering.extend(mep(&Mep { w: m.w + 2.0 * i.grow, h: m.h + 2.0 * i.grow, ..*m }).map(|x| (i.id, x)));
+            }
+        }
+        for (id, path, r) in &self.flex {
+            for i in covers.get(id).into_iter().flatten() {
+                let mut x = Mesh::default();
+                tube_of(&mut x, path, *r + i.grow, 32);
+                covering.push((i.id, x));
             }
         }
         for w in &self.walls {
@@ -4166,16 +5619,20 @@ void: tr.root.int("m_cutting").unwrap_or(0) != 0,
         // family solids, in their family's coordinates
         progress(0.1);
         let mut by_fam: HashMap<i64, Vec<Mesh>> = HashMap::default();
-        let mut voids: HashMap<i64, Vec<Mesh>> = HashMap::default();
+        let mut voids: HashMap<i64, Vec<(i64, Mesh)>> = HashMap::default();
         // the form each of a family's solids comes from (same order)
         let mut src_of: HashMap<i64, Vec<i64>> = HashMap::default();
         // the solids hidden by default that a family parameter shows for some types
         let mut extra_fam: HashMap<i64, Vec<(i64, Mesh)>> = HashMap::default();
         for f in self.forms.iter() {
             if let Some(mut m) = self.form(f) {
+                m.tubes = f.circles.iter().map(|&(c, n, seam)| {
+                    let (lo, hi) = m.pos.iter().map(|p| dot(sub(p.map(|x| x as f64 / FEET), c), n)).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), z| (lo.min(z), hi.max(z)));
+                    Tube { ends: [add(c, mul(n, lo)), add(c, mul(n, hi))], seam, mat: f.mat, pattern: None }
+                }).collect();
                 if f.void {
                     if !family_doc {
-                        voids.entry(f.fam).or_default().push(m);
+                        voids.entry(f.fam).or_default().push((f.id, m));
                     }
                     continue;
                 }
@@ -4249,7 +5706,7 @@ void: tr.root.int("m_cutting").unwrap_or(0) != 0,
             if let Some(mut m) = m {
                 if f.void {
                     if !family_doc {
-                        voids.entry(f.fam).or_default().push(m);
+                        voids.entry(f.fam).or_default().push((f.id, m));
                     }
                     continue;
                 }
@@ -4276,18 +5733,7 @@ void: tr.root.int("m_cutting").unwrap_or(0) != 0,
         for (fam, vs) in &voids {
             let Some(solids) = by_fam.get_mut(fam) else { continue };
             for m in solids.iter_mut() {
-                for v in vs {
-                    let (Some(a), Some(b)) = (m.bbox(), v.bbox()) else { continue };
-                    if (0..3).any(|k| a.1[k] < b.0[k] || b.1[k] < a.0[k]) {
-                        continue;
-                    }
-                    if let Some((pos, tri)) = crate::rvt_csg::subtract((&m.pos, &m.tri), (&v.pos, &v.tri)) {
-                        let runs = m.runs.first().map(|r| vec![(0, r.1)]).unwrap_or_default();
-                        let vis = m.vis.first().map(|r| vec![(0, r.1)]).unwrap_or_default();
-                        let cats = m.cats.first().map(|r| vec![(0, r.1)]).unwrap_or_default();
-                        *m = Mesh { pos, tri, runs, patterned: m.patterned, cut_hatched: m.cut_hatched, vis, cats };
-                    }
-                }
+                m.cut(vs.iter().map(|v| &v.1));
             }
         }
         // families drawn only as plan symbols (no solids): their filled regions as 1 cm plates
@@ -4312,6 +5758,7 @@ void: tr.root.int("m_cutting").unwrap_or(0) != 0,
                 vis: -1,
                 sketch: sk,
                 loops: closed,
+                circles: Vec::new(),
                 start: 0.0,
                 end: 0.01 / FEET,
             };
@@ -4326,6 +5773,8 @@ void: tr.root.int("m_cutting").unwrap_or(0) != 0,
             .filter(|f| !solid.contains(f) && by_fam.contains_key(f))
             .collect();
         let mut plan_insts: Vec<i64> = Vec::new();
+        // the instances whose family has no solid
+        let mut bare: Vec<i64> = Vec::new();
         if std::env::var_os("RVT_SHAPE_DEBUG").is_some() {
             eprintln!("forms built in {:?}", t0.elapsed());
         }
@@ -4401,52 +5850,29 @@ void: tr.root.int("m_cutting").unwrap_or(0) != 0,
             [root_of(b), Some(b)]
                 .into_iter()
                 .flatten()
-                .find(|f| *f > 0 && (by_fam.contains_key(f) || hosts.contains(f)))
+                .find(|f| *f > 0 && (by_fam.contains_key(f) || hosts.contains(f) || hosted.contains(f)))
         };
-        let mut nested: HashMap<i64, Vec<(i64, Trf)>> = HashMap::default();
-        for &(_, sym, owner, t) in &self.instances {
+        let mut nested: HashMap<i64, Vec<(i64, i64, i64, Trf)>> = HashMap::default();
+        for &(id, sym, owner, t) in &self.instances {
             if owner > 0 {
                 if let Some(f) = fam_of(sym) {
-                    nested.entry(owner).or_default().push((f, t));
+                    nested.entry(owner).or_default().push((id, sym, f, t));
                 }
             }
         }
-        // a family's solids with its nested families, in the family frame, solid by solid
-        // (memoized: nested families repeat; the size is capped against runaway nesting)
-        const CAP: usize = 400_000;
-        type Parts = std::rc::Rc<Vec<Mesh>>;
-        fn flat(
-            fam: i64,
-            by_fam: &HashMap<i64, Vec<Mesh>>,
-            nested: &HashMap<i64, Vec<(i64, Trf)>>,
-            symbols_only: &crate::det::HashSet<i64>,
-            depth: u32,
-            memo: &mut HashMap<i64, Parts>,
-        ) -> Parts {
-            if let Some(m) = memo.get(&fam) {
-                return m.clone();
-            }
-            let mut out: Vec<Mesh> = by_fam.get(&fam).cloned().unwrap_or_default();
-            let mut size: usize = out.iter().map(|m| m.pos.len()).sum();
-            if depth < 4 {
-                for (f, ti) in nested.get(&fam).map(|v| v.as_slice()).unwrap_or(&[]) {
-                    // a 2D symbol nested in a family (flow arrows…) has no volume: Revit
-                    // shows it only in the views and states its parameters select
-                    if *f == fam || size > CAP || symbols_only.contains(f) {
-                        continue;
-                    }
-                    for m in flat(*f, by_fam, nested, symbols_only, depth + 1, memo).iter() {
-                        let mut q = Mesh::default();
-                        append(&mut q, m, ti);
-                        size += q.pos.len();
-                        out.push(q);
-                    }
-                }
-            }
-            let r = std::rc::Rc::new(out);
-            memo.insert(fam, r.clone());
-            r
-        }
+        let fams: HashMap<i64, i64> = self.symbols.keys().filter_map(|&s| Some((s, fam_of(s)?))).collect();
+        let fam_roots: HashMap<i64, i64> = self.symbols.values().filter_map(|&(_, b)| Some((b, root_of(b)?))).collect();
+        let (fam_of, root_of) = (|sym: i64| fams.get(&sym).copied(), |fam: i64| fam_roots.get(&fam).copied());
+        self.size_nested(&fams, &nested);
+        // the family documents holding a family whose document is not found (what it holds is
+        // not known)
+        let unknown = self.instances.iter().filter(|i| i.2 > 0 && self.symbols.get(&i.1).and_then(|s| root_of(s.1)).is_none());
+        let unknown: crate::det::HashSet<i64> = unknown.map(|i| i.2).collect();
+        // a face-based family with only its sample host and symbols
+        let empty = |f: i64| !unknown.contains(&f) && (!by_fam.contains_key(&f) || plan_only.contains(&f));
+        let nothing = |f: i64| hosted.contains(&f) && no_solid(f, 0, &empty, &nested);
+        let sketch_of: HashMap<i64, i64> = self.forms.iter().map(|f| (f.id, f.sketch)).collect();
+        let curve_sketch: HashMap<i64, i64> = self.sketch_curves.iter().filter(|(k, _)| self.sketch_plane_id.contains_key(k)).flat_map(|(k, v)| v.iter().map(|c| (*c, *k))).collect();
         /// World box (metres) of a part's box (metres, family frame) placed by `t` (feet).
         fn placed_box(b: ([f32; 3], [f32; 3]), t: &Trf) -> ([f64; 3], [f64; 3]) {
             let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
@@ -4465,7 +5891,6 @@ void: tr.root.int("m_cutting").unwrap_or(0) != 0,
             (lo, hi)
         }
         let cover = 0.6;
-        let mut memo: HashMap<i64, Parts> = HashMap::default();
         // the types of each family document, and the extents of one of its own sizes
         let mut types_of: HashMap<i64, Vec<i64>> = HashMap::default();
         for &t in self.sym_faces.keys() {
@@ -4473,12 +5898,25 @@ void: tr.root.int("m_cutting").unwrap_or(0) != 0,
                 types_of.entry(f).or_default().push(t);
             }
         }
-        let mut doc_ext: HashMap<i64, Option<Vec<Option<f64>>>> = HashMap::default();
-        let forms2_by_id: HashMap<i64, usize> = self.forms2.iter().enumerate().map(|(k, f)| (f.id, k)).collect();
-        let mut part_boxes: HashMap<i64, std::rc::Rc<Vec<Option<([f32; 3], [f32; 3])>>>> =
-            HashMap::default();
+        let mut sizer = Sizer {
+            shapes: &self,
+            by_fam: &by_fam,
+            src_of: &src_of,
+            extra: &extra_fam,
+            voids: &voids,
+            forms2: self.forms2.iter().map(|f| (f.id, f)).collect(),
+            labelled_ends: self.sketches.iter().filter(|(id, _)| self.sketch_curves.get(id).is_some_and(|l| l.iter().any(|c| self.labelled_arcs.contains_key(c)))).map(|(_, d)| d.user).collect(),
+            sketch_of: &sketch_of,
+            curve_sketch: &curve_sketch,
+            nested: &nested,
+            plan_only: &plan_only,
+            types_of: &types_of,
+            doc_ext: HashMap::default(),
+            done: HashMap::default(),
+        };
         let dbg = std::env::var_os("RVT_SHAPE_DEBUG").is_some();
         let mut st = [0usize; 6];
+        let mut covered: Vec<(i64, i64, i64, Trf, Sized)> = Vec::new();
         progress(0.4);
         let step = (self.instances.len() / 100).max(1);
         for (k, &(id, sym, owner, t)) in self.instances.iter().enumerate() {
@@ -4507,78 +5945,27 @@ void: tr.root.int("m_cutting").unwrap_or(0) != 0,
             if plan_only.contains(&f) {
                 plan_insts.push(id);
             }
-            let parts = flat(f, &by_fam, &nested, &plan_only, 0, &mut memo);
-            if parts.iter().all(|m| m.tri.is_empty()) {
-                continue;
+            let sized_as = sizer.parts(id, f, sym, Vec::new(), 0);
+            let (parts, pb, stretch) = &*sized_as;
+            if covers.contains_key(&id) {
+                covered.push((id, sym, f, t, sized_as.clone()));
             }
-            st[2] += 1;
-            // its type's sizes (or its own): the family's solids stretched to them
-            let solid = parts.iter().filter_map(|m| m.bbox()).fold(None, |acc: Option<(V3, V3)>, (lo, hi)| {
-                let (lo, hi) = (lo.map(|x| x as f64 / FEET), hi.map(|x| x as f64 / FEET));
-                Some(match acc {
-                    Some((a, b)) => ([a[0].min(lo[0]), a[1].min(lo[1]), a[2].min(lo[2])], [b[0].max(hi[0]), b[1].max(hi[1]), b[2].max(hi[2])]),
-                    None => (lo, hi),
-                })
-            });
-            let stretch = self.stretch_for(id, f, sym, solid, &mut doc_ext, &|r| types_of.get(&r).cloned().unwrap_or_default());
-            let parts: Parts = match &stretch {
-                Some(st) => {
-                    // its sweeps rebuilt for the sizes (arcs kept round, profiles resized),
-                    // unless a void of the family cuts them; its other solids stretched
-                    let src = src_of.get(&f).filter(|_| !voids.contains_key(&f));
-                    std::rc::Rc::new(
-                        parts
-                            .iter()
-                            .enumerate()
-                            .map(|(k, m)| {
-                                let re = src.and_then(|v| v.get(k))
-                                    .and_then(|fid| forms2_by_id.get(fid))
-                                    .and_then(|&i| self.resweep(&self.forms2[i], sym, st));
-                                if std::env::var("RVT_STRETCH_DEBUG").is_ok_and(|v| v == id.to_string()) {
-                                    eprintln!("  part {k} form {:?} resweep {} pts {}", src.and_then(|v| v.get(k)), re.is_some(), m.pos.len());
-                                }
-                                re.unwrap_or_else(|| st.mesh(m))
-                            })
-                            .collect(),
-                    )
-                }
-                None => parts,
-            };
-            // the solids a family parameter hides or shows for its type
-            let hide: Vec<usize> = src_of.get(&f).map_or(Vec::new(), |v| {
-                v.iter().enumerate().filter(|(k, fid)| *k < parts.len() && !self.form_shows(**fid, sym)).map(|(k, _)| k).collect()
-            });
-            let shown: Vec<&(i64, Mesh)> = extra_fam.get(&f).map_or(Vec::new(), |v| v.iter().filter(|(fid, _)| self.form_shows(*fid, sym)).collect());
-            let changed = !hide.is_empty() || !shown.is_empty();
-            let parts: Parts = if changed {
-                let mut v: Vec<Mesh> = parts.as_ref().clone();
-                for k in hide {
-                    v[k] = Mesh::default();
-                }
-                for (fid, m) in shown {
-                    let m = match &stretch {
-                        Some(st) => forms2_by_id.get(fid).and_then(|&i| self.resweep(&self.forms2[i], sym, st)).unwrap_or_else(|| st.mesh(m)),
-                        None => m.clone(),
-                    };
-                    v.push(m);
-                }
-                std::rc::Rc::new(v)
-            } else {
-                parts
-            };
-            let pb = match (&stretch, changed) {
-                (None, false) => part_boxes
-                    .entry(f)
-                    .or_insert_with(|| std::rc::Rc::new(parts.iter().map(|m| m.bbox()).collect()))
-                    .clone(),
-                _ => std::rc::Rc::new(parts.iter().map(|m| m.bbox()).collect()),
-            };
+            // (its lines and texts follow, with or without solids)
             if let Some(s) = stretch {
                 if std::env::var("RVT_STRETCH_DEBUG").is_ok_and(|v| v == id.to_string()) {
                     eprintln!("STRETCH {id} sym {sym} fam {f}: {s:?}");
                 }
-                stretches.insert(id, s);
+                stretches.insert(id, s.clone());
             }
+            if parts.iter().all(|m| m.tri.is_empty()) {
+                if nothing(f) {
+                    bare.push(id);
+                }
+                continue;
+            }
+            st[2] += 1;
+            // (without those its type hides)
+            let filled = parts.iter().filter(|m| !m.tri.is_empty()).count();
             let Some(&(blo, bhi)) = boxes.get(&id) else {
                 let mut m = Mesh::default();
                 for p in parts.iter() {
@@ -4623,8 +6010,8 @@ void: tr.root.int("m_cutting").unwrap_or(0) != 0,
             // excepted, their default type being stretched below)
             let covers = !keep.is_empty()
                 && (covered == 3
-                    || (covered == 2 && keep.len() == parts.len())
-                    || (keep.len() == parts.len() && !self.sym_size.contains_key(&sym)));
+                    || (covered == 2 && keep.len() == filled)
+                    || (keep.len() == filled && !self.sym_size.contains_key(&sym)));
             if covers {
                 let mut m = Mesh::default();
                 for &k in &keep {
@@ -4648,7 +6035,7 @@ void: tr.root.int("m_cutting").unwrap_or(0) != 0,
             // a door or window of another type: the solids of the family's default type
             // stretched to the type's width (family x) and height (family z, from the sill)
             if let Some(&(w, h)) = self.sym_size.get(&sym) {
-                if let Some(m) = sized(&parts, &pb, w * FEET, h * FEET, &t, (blo, bhi), tol) {
+                if let Some(m) = sized(parts, pb, w * FEET, h * FEET, &t, (blo, bhi), tol) {
                     st[5] += 1;
                     out.insert(id, m);
                     continue;
@@ -4657,7 +6044,7 @@ void: tr.root.int("m_cutting").unwrap_or(0) != 0,
             // another type (other sizes): MEP fittings and most parametric families scale
             // with their nominal size: the solids scaled about the insertion point so that
             // their box is the instance's
-            if let Some(m) = uniform_fit(&parts, &placed, &t, (blo, bhi)) {
+            if let Some(m) = uniform_fit(parts, &placed, &t, (blo, bhi)) {
                 st[5] += 1;
                 out.insert(id, m);
                 continue;
@@ -4739,6 +6126,75 @@ void: tr.root.int("m_cutting").unwrap_or(0) != 0,
             );
         }
         progress(0.96);
+        // the insulation of the fittings
+        let dirs = covered.iter().flat_map(|(id, _, f, t, _)| self.fam_connectors.get(f).into_iter().flatten().filter_map(move |c| Some(((*id, c.index), norm(t.lin(c.out))?)))).collect();
+        let at = self.connectors(&insulations, &dirs);
+        let nested_ids: crate::det::HashSet<i64> = self.instances.iter().filter(|i| i.2 > 0).map(|i| i.0).collect();
+        for (id, sym, f, t, parts) in &covered {
+            let own = src_of.get(f).map_or(&[][..], |v| v);
+            let pts = |m: &Mesh| -> Vec<V3> { m.tri.iter().flatten().map(|&i| t.apply(m.pos[i as usize].map(|x| x as f64 / FEET))).collect() };
+            let all: Vec<V3> = parts.0.iter().flat_map(pts).collect();
+            let past = self.takeoffs.get(id).copied();
+            let conns = self.fam_connectors.get(f).map_or(&[][..], |v| v);
+            let one = conns.iter().all(|c| c.form == conns[0].form);
+            let mut seats: Vec<Seat> = conns.iter().map(|c| {
+                let (i, form) = (c.index, c.form);
+                let rect = c.rect.map(|(u, size)| {
+                    let [w, h] = size.map(|(p, v)| p.and_then(|p| self.length_of(*sym, p)).unwrap_or(v));
+                    (t.lin(u), w, h)
+                });
+                let (at, out) = at.get(&(*id, i)).map_or(([0.0; 3], None), |&(p, d)| (p, Some(d)));
+                let nested = nested_ids.contains(&form);
+                let (pts, form) = if let Some(k) = own.iter().position(|o| *o == form) {
+                    (pts(&parts.0[k]), form)
+                } else if self.ref_planes.get(f).is_some_and(|v| v.iter().any(|p| p.0 == form)) {
+                    (Vec::new(), -1)
+                } else {
+                    // (forms joined together, or a nested family)
+                    (all.clone(), form)
+                };
+                let radius = c.radius.filter(|_| rect.is_none()).and_then(|p| self.length_of(*sym, p)).filter(|r| *r > 0.0);
+                let mut s = Seat { at, out, pts, form, rect, radius, lead: 0.0, segment: None, past: 0.0, nested };
+                // (the insulation's stored ends may be older than its host: at the end of the form)
+                if let Some(d) = out.filter(|&d| one && rect.is_none() && !s.pts.is_empty() && grown_section(&s.pts, at, d, 0.0).is_none()) {
+                    s.at = add(at, mul(d, s.pts.iter().map(|&p| dot(sub(p, at), d)).fold(f64::NEG_INFINITY, f64::max)));
+                }
+                // (as long as its four corners go along together)
+                if let Some((d, (l, _))) = out.filter(|_| rect.is_some()).and_then(|d| Some((mul(d, -1.0), s.section(mul(d, -1.0), 0.0)?))) {
+                    let near = |a: V3, b: V3| dot(sub(a, b), sub(a, b)) < 1e-5;
+                    let ends = all.iter().map(|&p| dot(sub(p, at), d)).filter(|&k| k > s.lead && l.iter().all(|&c| all.iter().any(|&q| near(q, add(c, mul(d, k))))));
+                    s.lead = ends.fold(0.0, f64::max);
+                }
+                s
+            }).collect();
+            // (a transition is built between its connectors' own sizes, the others round the form)
+            if seats.iter().zip(seats.iter().skip(1)).all(|(a, b)| a.radius == b.radius) {
+                seats.iter_mut().for_each(|s| s.radius = None);
+            }
+            // (an elbow of straight pieces: it turns past the forms at its ends)
+            if let Some((max, form)) = own.iter().find_map(|o| Some((*self.segmented.get(o)?, o))) {
+                let max = self.sym_driven.get(form).and_then(|l| l.iter().find(|p| p.1 == SEGMENT_ANGLE)).and_then(|p| self.length_of(*sym, p.0)).unwrap_or(max);
+                for s in &mut seats {
+                    let (l, m) = s.out.map_or((0.0, 0.0), |d| s.pts.iter().map(|&p| dot(p, d)).fold((f64::INFINITY, f64::NEG_INFINITY), |(l, m), x| (l.min(x), m.max(x))));
+                    s.lead = m - l;
+                    s.segment = Some(max).filter(|m| *m > 0.01);
+                }
+            }
+            if let (Some(past), Some(s)) = (past, seats.first_mut()) {
+                s.past = past;
+                seats.reverse();
+            }
+            for i in &covers[id] {
+                covering.extend(insulate(&seats, i.grow).map(|m| (i.id, m)));
+            }
+        }
+        let ty: HashMap<i64, i64> = insulations.iter().map(|i| (i.id, i.ty)).collect();
+        for (id, mut m) in covering {
+            m.runs = vec![(0, ty.get(&id).and_then(|t| self.insulation_mats.get(t)).map_or(Mat::None, |m| Mat::Elem(*m)))];
+            out.insert(id, m);
+        }
+        // (those not rebuilt: nothing, not their box round their host)
+        bare.extend(ty.into_keys().filter(|i| !out.contains_key(i)));
         // wall footings: the profile swept along the driver line; the driver stops at the
         // wall's ends, the footing at its joins, so an axis-aligned sweep is extended or
         // trimmed to the footing's box along its axis
@@ -4901,21 +6357,33 @@ void: tr.root.int("m_cutting").unwrap_or(0) != 0,
                 v.iter().find(|(k, _)| self.param_names.get(k) == Some(n)).map(|(_, e)| *e)
             });
             let value = |p: i64| self.elem_values.get(id).and_then(|v| named(v, p)).or_else(|| syms.get(id).and_then(|s| self.elem_values.get(s)).and_then(|v| named(v, p)));
+            let elem = |m: Mat| match m {
+                Mat::Param(p) => value(p),
+                Mat::Elem(e) => Some(e),
+                _ => None,
+            };
+            m.tubes.retain_mut(|t| {
+                t.pattern = elem(t.mat).and_then(|e| self.mat_patterned.get(&e)).copied();
+                t.pattern.is_some()
+            });
+            let ends = m.runs.iter().skip(1).map(|r| r.0).chain([m.tri.len() as u32]);
+            m.clear = m.runs.iter().zip(ends).filter(|(r, _)| elem(r.1).is_some_and(|e| self.mat_clear.contains(&e))).map(|(r, end)| (r.0, end)).collect();
             for r in m.runs.iter_mut() {
-                let e = match r.1 {
-                    Mat::Param(p) => value(p),
-                    Mat::Elem(e) => Some(e),
-                    _ => None,
-                };
+                let e = elem(r.1);
                 if e.is_some_and(|e| self.mat_cut.contains(&e)) {
                     m.cut_hatched = true;
                 }
-                if e.is_some_and(|e| self.mat_patterned.contains(&e)) {
+                // shortcut: one colour for the whole element, until a cut one of several is met
+                m.cut_fill = m.cut_fill.or(e.and_then(|e| self.mat_cut_solid.get(&e)).copied());
+                if e.is_some_and(|e| self.mat_patterned.contains_key(&e)) {
                     m.patterned = true;
                 }
                 r.1 = e.and_then(|e| self.mat_colors.get(&e)).map_or(Mat::None, |c| Mat::Color(*c));
             }
         }
+        // an element with an empty mesh is drawn with nothing, not even its box
+        out.retain(|_, m| !m.tri.is_empty());
+        out.extend(bare.into_iter().map(|id| (id, Mesh::default())));
         (out, stretches)
     }
 
@@ -5365,6 +6833,163 @@ pub fn classes() -> &'static [&'static str] {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn round_profile_grows_both_ways() {
+        let circle = |r: f64| (0..=16).map(|i| (i as f64 / 16.0 * std::f64::consts::TAU).sin_cos()).map(|(y, x)| [r * x, r * y, 0.0]).collect::<Vec<_>>();
+        let square = vec![[-0.5, -0.5, 0.0], [0.5, -0.5, 0.0], [0.5, 0.5, 0.0], [-0.5, 0.5, 0.0], [-0.5, -0.5, 0.0]];
+        let mut sh = super::Shapes::default();
+        // profile 1's own parameter 11 at 0.5, driven by its host's 21, which type 2 puts at 1
+        sh.sym_driven.insert(1, vec![(21, 11)]);
+        sh.sym_lengths.insert(1, [(11, 0.5)].into_iter().collect());
+        sh.sym_lengths.insert(2, [(21, 1.0)].into_iter().collect());
+        sh.param_names.insert(21, "p".into());
+        assert_eq!(sh.profile_scale(1, 2, &[circle(0.5)]), [2.0, 2.0]); // its radius
+        assert_eq!(sh.profile_scale(1, 2, &[circle(0.25)]), [2.0, 2.0]); // its diameter
+        assert_eq!(sh.profile_scale(1, 2, &[square]), [2.0, 1.0]);
+    }
+
+    /// A circle whose labelled diameter the type changes stays round, whatever the planes do.
+    #[test]
+    fn labelled_circle_stays_round() {
+        let tube = super::Tube { ends: [[0.0; 3], [0.0, 0.0, 1.0]], seam: [0.5, 0.0, 0.0], mat: super::Mat::None, pattern: None };
+        let f = super::FEET as f32;
+        let m = super::Mesh { pos: vec![[0.5 * f, 0.0, 0.0], [0.0, 0.5 * f, f]], tubes: vec![tube], ..Default::default() };
+        let st = super::Stretch([vec![(-0.5, -0.8), (0.5, 0.8)], vec![(0.0, 0.0)], vec![(0.0, 0.0), (1.0, 4.0)]]);
+        let mut sh = super::Shapes::default();
+        sh.labelled_radii.insert(1, vec![(7, 1.0, [0.0; 3], 0.5)]);
+        sh.sym_lengths.insert(2, [(7, 2.0)].into_iter().collect());
+        let mut out = st.mesh(&m);
+        sh.round(1, 2, &m, &mut out);
+        let near = |p: [f32; 3], q: [f32; 3]| (0..3).all(|i| (p[i] - q[i] * f).abs() < 1e-5);
+        assert!(near(out.pos[0], [1.0, 0.0, 0.0]) && near(out.pos[1], [0.0, 1.0, 4.0]), "{:?}", out.pos);
+        assert_eq!((out.tubes[0].seam, out.tubes[0].ends[1]), ([1.0, 0.0, 0.0], [0.0, 0.0, 4.0]));
+    }
+
+    #[test]
+    fn sketch_follows_its_own_planes() {
+        use super::Stretch;
+        // two planes at 0 part in the type (to 0 and -1): a sketch goes with the one it is on
+        let base = Stretch([vec![(0.0, 0.0), (1.0, 2.0)], Vec::new(), Vec::new()]);
+        let st = base.with([(0, 0.0, -1.0)].iter());
+        assert_eq!((st.map(0, 0.0), st.map(0, 1.0)), (-1.0, 2.0));
+        // its own disagreeing: as the family
+        assert_eq!(base.with([(0, 0.0, -1.0), (0, 0.0, 0.0)].iter()).map(0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn leg_turns_with_its_elbow() {
+        use super::*;
+        // a quarter turn about the origin of radius 1, then a leg of 1; the type: radius 2, 180
+        // degrees, a leg of 3
+        let arc = Exact::Arc { c: [0.0; 3], x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0], r: 1.0, t0: 0.0, t1: std::f64::consts::FRAC_PI_2 };
+        let mut s = Shapes::default();
+        s.param_names = [(1, "a"), (2, "r"), (3, "l"), (11, "a"), (12, "r"), (13, "l")].map(|(k, v)| (k, v.to_string())).into_iter().collect();
+        s.sym_lengths.insert(20, [(11, std::f64::consts::PI), (12, 2.0), (13, 3.0)].into_iter().collect());
+        s.labelled_angles.insert(9, vec![(1, std::f64::consts::FRAC_PI_2)]);
+        s.labelled_radii.insert(9, vec![(2, 1.0, [0.0; 3], 1.0)]);
+        s.labelled_lines.insert(101, 3);
+        s.curve_src = [(200, 100), (201, 101)].into_iter().collect();
+        s.sketch_curves.insert(50, vec![200, 201]);
+        let leg = (Exact::Line([0.0, 1.0, 0.0], [-1.0, 1.0, 0.0]), [-1.0, 1.0, 0.0]);
+        s.sketches.insert(50, SketchData { user: 7, plane: None, curves: Vec::new(), exact: vec![arc, leg.0] });
+        let f = Form2 { id: 7, fam: 9, cat: -1, mat: Mat::None, void: false, vis: -1, kind: Kind::Sweep { profile: -1, path: 50, sym: -1, off: [0.0; 3], flip: false } };
+        let t = s.turns(&[&f], 20, &|_, _| Stretch::default());
+        let l = t[0].line([0.0, 1.0, 0.0], leg.1).unwrap();
+        let near = |p: V3, q: V3| dot(sub(p, q), sub(p, q)) < 1e-12;
+        assert!(near(l[0], [-2.0, 0.0, 0.0]) && near(l[1], [-2.0, -3.0, 0.0]), "{l:?}");
+        // a line before the arc stays its own
+        assert!(t[0].line([1.0, -1.0, 0.0], [1.0, 0.0, 0.0]).is_none());
+    }
+
+    #[test]
+    fn nested_type_at_the_hosts_length() {
+        use super::*;
+        // a plane at 1 from the centre one, by a labelled length; the host gives 3
+        let mut s = Shapes::default();
+        let x = [1.0, 0.0, 0.0];
+        s.ref_planes.insert(9, vec![(101, 1, [0.0; 3], x), (102, 14, x, x)]);
+        s.plane_dims.insert(9, vec![PlaneDim { planes: vec![101, 102], label: Some(31), equal: false, locked: false }]);
+        s.param_names = [(31, "w".to_string()), (32, "w".to_string())].into_iter().collect();
+        let mut faces = vec![None; 10];
+        faces[1] = Some(([0.0; 3], x));
+        faces[9] = Some((x, x));
+        let new = s.place_planes(9, &faces, &[(32, 3.0)].into_iter().collect()).unwrap();
+        assert!((new[9].unwrap().0[0] - 3.0).abs() < 1e-9 && new[1].unwrap().0[0].abs() < 1e-9, "{new:?}");
+        // the host drives the nested type's own parameter, not its instance's
+        let t = Trf::new([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], [0.0; 3]);
+        s.instances.push((1, 20, -1, t));
+        s.sym_lengths = [(20, [(31, 3.0)].into_iter().collect()), (30, [(41, 1.0)].into_iter().collect())].into_iter().collect();
+        s.sym_driven.insert(30, vec![(31, 41)]);
+        s.size_nested(&[(20, 8)].into_iter().collect(), &[(8, vec![(10, 30, 7, t)])].into_iter().collect());
+        assert_eq!(s.sym_lengths[&s.nested_type[&(20, 10)]][&41], 3.0);
+    }
+
+    #[test]
+    fn insulation_round_fittings() {
+        use super::*;
+        let seat = |at: V3, out: V3, pts: Vec<V3>, form: i64| Seat { at, out: Some(out), pts, form, rect: None, radius: None, lead: 0.0, segment: None, past: 0.0, nested: false };
+        let square = |x: f64| [[x, -1.0, -1.0], [x, 1.0, -1.0], [x, 1.0, 1.0], [x, -1.0, 1.0]];
+        let size = |m: Mesh| m.bbox().map(|(lo, hi)| (lo.map(|x| (x as f64 / FEET * 100.0).round() / 100.0), hi.map(|x| (x as f64 / FEET * 100.0).round() / 100.0))).unwrap();
+        let x = [1.0, 0.0, 0.0];
+        // a cap 2 deep: as thick past its end as round it
+        let cap = seat([0.0; 3], mul(x, -1.0), [square(0.0), square(2.0)].concat(), 7);
+        assert_eq!(size(insulate(&[cap], 0.5).unwrap()), ([0.0, -1.5, -1.5], [2.5, 1.5, 1.5]));
+        // an elbow tighter than what goes round it: nothing passes the line it turns about
+        let ends = [seat([0.0; 3], mul(x, -1.0), square(0.0).to_vec(), 7), seat([1.2, 1.2, 0.0], [0.0, 1.0, 0.0], Vec::new(), 7)];
+        let (lo, hi) = size(insulate(&ends, 0.5).unwrap());
+        assert_eq!((lo, hi[1]), ([0.0, -1.5, -1.5], 1.2));
+        assert!((hi[0] - 2.7).abs() < 0.02, "{hi:?}");
+        // a round one: a circle, whatever its facets
+        let pts: Vec<V3> = (0..12).map(|k| (k as f64 * std::f64::consts::TAU / 12.0).sin_cos()).map(|(s, c)| [0.0, c, s]).collect();
+        let (_, round) = grown_section(&pts, [0.0; 3], x, 0.5).unwrap();
+        assert!((round.unwrap().1 - 1.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn nothing_solid_through_nesting() {
+        use super::*;
+        let t = || Trf::new([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], [0.0; 3]);
+        let nested: HashMap<i64, Vec<(i64, i64, i64, Trf)>> = [(1, vec![(10, 20, 2, t())]), (3, vec![(11, 21, 4, t())])].into_iter().collect();
+        let empty = |f: i64| f != 4;
+        assert!(no_solid(1, 0, &empty, &nested));
+        // a nested family with a solid
+        assert!(!no_solid(3, 0, &empty, &nested));
+    }
+
+    #[test]
+    fn square_to_round_sides() {
+        use super::*;
+        let f = Frame { o: [0.0; 3], u: [1.0, 0.0, 0.0], v: [0.0, 1.0, 0.0], n: [0.0, 0.0, 1.0] };
+        let sq = [[1.0, 1.0, 0.0], [-1.0, 1.0, 0.0], [-1.0, -1.0, 0.0], [1.0, -1.0, 0.0]];
+        let round: Vec<V3> = (0..16).map(|i| (i as f64 / 16.0 * std::f64::consts::TAU).sin_cos()).map(|(y, x)| [x * 0.5, y * 0.5, 1.0]).collect();
+        let (c, r) = cone(&sq, &round, &f).unwrap();
+        assert_eq!((c.len(), r.len()), (20, 20));
+        // each corner with its own quarter of the round
+        for (c, r) in c.iter().zip(&r) {
+            assert!(c[0] * r[0] > -1e-9 && c[1] * r[1] > -1e-9, "{c:?} {r:?}");
+        }
+        // not from a polygon with a notch
+        assert!(cone(&[[1.0, 1.0, 0.0], [0.0, 0.1, 0.0], [-1.0, 1.0, 0.0], [0.0, -1.0, 0.0]], &round, &f).is_none());
+    }
+
+    #[test]
+    fn profile_inside_an_arc_follows_its_angle() {
+        use super::*;
+        // drawn half way of a quarter turn; the type turns 180 degrees
+        let arc = Exact::Arc { c: [0.0; 3], x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0], r: 1.0, t0: 0.0, t1: std::f64::consts::FRAC_PI_2 };
+        let mut s = Shapes::default();
+        s.param_names = [(1, "a"), (11, "a")].map(|(k, v)| (k, v.to_string())).into_iter().collect();
+        s.sym_lengths.insert(20, [(11, std::f64::consts::PI)].into_iter().collect());
+        s.labelled_angles.insert(9, vec![(1, std::f64::consts::FRAC_PI_2)]);
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let (o, out) = ([h, h, 0.0], [h, h, 0.0]);
+        let a = SketchData { user: 7, plane: Some((o, out, [0.0, 0.0, 1.0])), curves: vec![vec![o, [1.1 * h, 1.1 * h, 0.0]]], exact: Vec::new() };
+        let path = SketchData { user: 7, plane: None, curves: Vec::new(), exact: vec![arc] };
+        let to = s.carried(9, 20, (60, &a), &path, &Stretch::default()).unwrap().curves;
+        let near = |p: V3, q: V3| dot(sub(p, q), sub(p, q)) < 1e-12;
+        assert!(near(to[0][0], [0.0, 1.0, 0.0]) && near(to[0][1], [0.0, 1.1, 0.0]), "{to:?}");
+    }
+
+    #[test]
     fn stretch_between_planes() {
         // planes at 0 and 1 moved to 0 and 2; beyond the last, points move with it
         let st = super::Stretch::new([vec![(0.0, 0.0), (1.0, 2.0)], vec![], vec![(0.0, 0.0)]]).unwrap();
@@ -5392,9 +7017,105 @@ mod tests {
     }
 
     #[test]
+    fn materials_of_faces() {
+        use super::*;
+        // one part for each colour and opacity, what has none in what is given instead
+        let (glass, solid) = (([9, 8, 7], opacity(0.75)), ([9, 8, 7], opacity(0.0)));
+        let m = Mesh { tri: vec![[0; 3], [1; 3], [2; 3], [3; 3]], runs: vec![(0, Mat::None), (1, Mat::Color(glass)), (2, Mat::Color(solid)), (3, Mat::Color(glass))], ..Default::default() };
+        let grey = ([127; 3], 100);
+        let parts = m.by_paint(|t| m.color_of(t).or(Some(grey)));
+        assert_eq!(parts, vec![(Some(grey), vec![[0; 3]]), (Some(([9, 8, 7], 25)), vec![[1; 3], [3; 3]]), (Some(solid), vec![[2; 3]])]);
+        // nested instance 5 of type 20: what its host drives, its type's value, else as it was
+        let mut s = Shapes::default();
+        s.param_names = [(1, "A"), (2, "A"), (3, "B"), (4, "B")].map(|(k, v)| (k, v.to_string())).into_iter().collect();
+        s.sym_driven.insert(5, vec![(6, 2)]);
+        s.elem_values.insert(20, [(2, 70), (4, 71)].into_iter().collect());
+        assert_eq!([Mat::Param(1), Mat::Param(3), Mat::Param(9), Mat::Elem(8)].map(|p| s.hosted(p, 5, 20)), [Mat::Param(6), Mat::Elem(71), Mat::Param(9), Mat::Elem(8)]);
+    }
+
+    #[test]
+    fn nested_family_as_its_host_gives_it() {
+        use super::*;
+        // family 1 (type 10) holds instance 5 of family 2 (type 20, twice as wide as family 2
+        // is saved), shown and its form 7 shown as the type of family 1 says
+        let trf = || Trf::new([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], [10.0, 0.0, 0.0]);
+        let mut s = Shapes::default();
+        s.param_names = [(1, "A"), (2, "A"), (3, "B"), (4, "B"), (6, "C")].map(|(k, v)| (k, v.to_string())).into_iter().collect();
+        s.form_shown = [(5, (true, 1)), (7, (true, 3))].into_iter().collect();
+        s.sym_driven.insert(5, vec![(6, 4)]);
+        let x = [1.0, 0.0, 0.0];
+        s.ref_planes.insert(2, vec![(100, 0, [-1.0, 0.0, 0.0], x), (101, 2, [1.0, 0.0, 0.0], x)]);
+        let mut faces = vec![None; 9];
+        (faces[0], faces[2]) = (Some(([-2.0, 0.0, 0.0], x)), Some(([2.0, 0.0, 0.0], x)));
+        s.sym_faces.insert(20, faces);
+        s.sym_ints.insert(20, [(4, 1)].into_iter().collect());
+        let f = FEET as f32;
+        let m = Mesh { pos: vec![[-f, 0.0, 0.0], [f, 0.0, 0.0], [f, f, 0.0]], tri: vec![[0, 1, 2]], ..Default::default() };
+        let mut width = |shown: i64, inner: i64| -> Option<(f32, f32)> {
+            s.sym_ints.insert(10, [(2, shown), (6, inner)].into_iter().collect());
+            let mut z = Sizer {
+                shapes: &s,
+                by_fam: &[(2, vec![m.clone()])].into_iter().collect(),
+                src_of: &[(2, vec![7])].into_iter().collect(),
+                extra: &HashMap::default(),
+                voids: &HashMap::default(),
+                forms2: HashMap::default(),
+                labelled_ends: Default::default(),
+                sketch_of: &HashMap::default(),
+                curve_sketch: &HashMap::default(),
+                nested: &[(1, vec![(5, 20, 2, trf())])].into_iter().collect(),
+                plan_only: &Default::default(),
+                types_of: &HashMap::default(),
+                doc_ext: HashMap::default(),
+                done: HashMap::default(),
+            };
+            let r = z.parts(9, 1, 10, Vec::new(), 0);
+            r.1.iter().flatten().next().map(|b| (b.0[0] / f, b.1[0] / f))
+        };
+        let (a, b) = width(1, 1).unwrap();
+        assert!((a - 8.0).abs() < 1e-4 && (b - 12.0).abs() < 1e-4, "{a} {b}");
+        assert_eq!(width(0, 1), None);
+        assert_eq!(width(1, 0), None);
+    }
+
+    #[test]
+    fn array_at_the_types_count() {
+        use super::*;
+        // family 1 saved with two bars (forms 7 and 8, groups 70 and 80) 1 ft apart, its type 10
+        // asking for four
+        let f = FEET as f32;
+        let bar = |x: f32| Mesh { pos: vec![[x * f, 0.0, 0.0], [(x + 0.5) * f, 0.0, 0.0], [x * f, f, 0.0]], tri: vec![[0, 1, 2]], ..Default::default() };
+        let mut s = Shapes::default();
+        s.param_names = [(1, "N"), (2, "N")].map(|(k, v)| (k, v.to_string())).into_iter().collect();
+        s.sym_ints.insert(10, [(2, 4)].into_iter().collect());
+        s.arrays.insert(1, vec![(1, 2, vec![70, 80])]);
+        s.group_of = [(7, 70), (8, 80)].into_iter().collect();
+        let mut z = Sizer {
+            shapes: &s,
+            by_fam: &[(1, vec![bar(0.0), bar(1.0)])].into_iter().collect(),
+            src_of: &[(1, vec![7, 8])].into_iter().collect(),
+            extra: &HashMap::default(),
+            voids: &HashMap::default(),
+            forms2: HashMap::default(),
+            labelled_ends: Default::default(),
+            sketch_of: &HashMap::default(),
+            curve_sketch: &HashMap::default(),
+            nested: &HashMap::default(),
+            plan_only: &Default::default(),
+            types_of: &HashMap::default(),
+            doc_ext: HashMap::default(),
+            done: HashMap::default(),
+        };
+        let r = z.parts(9, 1, 10, Vec::new(), 0);
+        let m: Vec<&Mesh> = r.0.iter().filter(|m| !m.tri.is_empty()).collect();
+        assert_eq!(m.iter().map(|m| m.tri.len()).sum::<usize>(), 4);
+        assert!((m[0].bbox().unwrap().1[0] / f - 3.5).abs() < 1e-4);
+    }
+
+    #[test]
     fn double_flip_is_a_turn() {
         assert_eq!(super::flip_signs(true, true), (1.0, 1.0));
-        assert_eq!(super::flip_signs(true, false), (-1.0, 1.0));
+        assert_eq!(super::flip_signs(true, false), (1.0, -1.0));
         assert_eq!(super::flip_signs(false, true), (1.0, -1.0));
     }
 

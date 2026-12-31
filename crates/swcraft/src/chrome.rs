@@ -300,7 +300,7 @@ pub fn checked(app: &App, id: &str) -> Option<bool> {
     let d = app.doc();
     Some(match id {
         "view.ortho" => d.is_some_and(|d| d.camera.ortho),
-        "view.edges" => s.edges,
+        "view.edges" => d.map_or(s.edges, |d| d.edges_on(s.edges)),
         "view.bbox" => d.is_some_and(|d| d.show_bbox),
         "view.section" => d.is_some_and(|d| d.section.is_some()),
         "view.grid" => s.show_grid,
